@@ -153,6 +153,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [dupMessage, setDupMessage] = useState<string>('');
+  const [spotifyUrl, setSpotifyUrl] = useState('');
+  const [spotifyImporting, setSpotifyImporting] = useState(false);
+  const [spotifyMsg, setSpotifyMsg] = useState('');
   const [updateStatus, setUpdateStatus] = useState<string>('');
   const [updateUrl, setUpdateUrl] = useState<string>('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -781,6 +784,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
                 {dupMessage && <p className="settings-feedback">{dupMessage}</p>}
+
+                <h3>{settings.language === 'pt' ? 'Importar playlist do Spotify' : 'Import Spotify Playlist'}</h3>
+                <p className="settings-muted">
+                  {settings.language === 'pt'
+                    ? 'Cole o link de uma playlist pública do Spotify para tocar aqui e alimentar suas recomendações.'
+                    : 'Paste a public Spotify playlist link to play it here and feed your recommendations.'}
+                </p>
+                <div className="settings-inline-actions" style={{ gap: 8 }}>
+                  <input
+                    type="text"
+                    className="settings-select"
+                    style={{ flex: 1, minWidth: 200 }}
+                    placeholder="https://open.spotify.com/playlist/..."
+                    value={spotifyUrl}
+                    onChange={e => setSpotifyUrl(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="pill-btn primary"
+                    disabled={spotifyImporting || !spotifyUrl.trim()}
+                    onClick={async () => {
+                      setSpotifyImporting(true);
+                      setSpotifyMsg('');
+                      try {
+                        const res = await window.potlyfy.importSpotifyPlaylist?.(spotifyUrl.trim());
+                        if (!res?.ok || !res.tracks?.length) {
+                          setSpotifyMsg(res?.error || (settings.language === 'pt' ? 'Nenhuma faixa encontrada.' : 'No tracks found.'));
+                        } else {
+                          const existing = (() => {
+                            try { return JSON.parse(localStorage.getItem('potlyfy.native.spotifySeeds.v1') || '[]'); }
+                            catch { return []; }
+                          })();
+                          const nextSeeds = Array.from(new Set([...res.tracks.map(t => t.videoId), ...(Array.isArray(existing) ? existing : [])])).slice(0, 30);
+                          try { localStorage.setItem('potlyfy.native.spotifySeeds.v1', JSON.stringify(nextSeeds)); } catch {}
+                          setSpotifyMsg(
+                            settings.language === 'pt'
+                              ? `Importada "${res.title}": ${res.tracks.length}/${res.totalSpotify} faixas prontas e adicionadas às recomendações!`
+                              : `Imported "${res.title}": ${res.tracks.length}/${res.totalSpotify} tracks matched & added to recommendations!`
+                          );
+                          setSpotifyUrl('');
+                          onReplayHistory(res.tracks[0]);
+                        }
+                      } finally {
+                        setSpotifyImporting(false);
+                      }
+                    }}
+                  >
+                    {spotifyImporting
+                      ? (settings.language === 'pt' ? 'Importando...' : 'Importing...')
+                      : (settings.language === 'pt' ? 'Importar' : 'Import')}
+                  </button>
+                </div>
+                {spotifyMsg && <p className="settings-feedback">{spotifyMsg}</p>}
               </div>
             )}
 
@@ -829,7 +885,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="diag-grid">
                   <div className="diag-card">
                     <span>{s.version}</span>
-                    <strong>Potlyfy Native 2.0.2</strong>
+                    <strong>Potlyfy Native 2.0.3</strong>
                   </div>
                   <div className="diag-card">
                     <span>{s.lastResponse}</span>

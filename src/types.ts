@@ -210,6 +210,13 @@ export interface PotlyfyAPI {
   getDiagReport?: () => Promise<string>;
   openLogFolder?: () => Promise<boolean>;
   reportIssue?: (summary?: string) => Promise<boolean>;
+  importSpotifyPlaylist?: (url: string) => Promise<{
+    ok: boolean;
+    title?: string;
+    totalSpotify?: number;
+    tracks?: Track[];
+    error?: string;
+  }>;
   fetchArtDataUrl: (url: string) => Promise<string | null>;
   clearCache: () => Promise<boolean>;
 }

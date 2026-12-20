@@ -18,6 +18,7 @@ const MAX_LOG_LINES = 200;
 
 const diagRing = [];
 let diagLogFile = '';
+let preferMuxedForSession = false;
 
 function sanitizeLogText(raw) {
   return String(raw || '')
@@ -163,12 +164,13 @@ function waitForDrainOrClose(res, signal) {
   });
 }
 
-async function tryRefreshStreamEntry(entry) {
-  if (!entry?.videoId || entry.refreshed || !backend) return false;
+async function tryRefreshStreamEntry(entry, isMidStream = false) {
+  // Never splice a different container (e.g. muxed mp4) mid-stream into an active adaptive demuxer —
+  // let the renderer retry cleanly from byte 0 with preferMuxed=true instead.
+  if (isMidStream || !entry?.videoId || entry.refreshed || !backend) return false;
   entry.refreshed = true;
   try {
-    // When adaptive stream returns 403 mid-track (e.g. >= 1 MB on some PCs/IPs), switch to muxed itag=18
-    const fresh = await backend.getStream(entry.videoId, true, 'high', true);
+    const fresh = await backend.getStream(entry.videoId, true, 'high', false);
     const nextUrl = entry.kind === 'video' ? (fresh?.videoUrl || fresh?.audioUrl) : fresh?.audioUrl;
     if (!nextUrl || nextUrl === entry.url) return false;
     if (urlToToken.get(entry.url) === entry.token) urlToToken.delete(entry.url);
@@ -178,7 +180,7 @@ async function tryRefreshStreamEntry(entry) {
     entry.contentType = '';
     entry.expiresAt = Date.now() + STREAM_TOKEN_TTL_MS;
     if (entry.token) urlToToken.set(nextUrl, entry.token);
-    recordDiag('info', 'proxy', `Switched to muxed fallback client=${entry.client} videoId=${entry.videoId}`);
+    recordDiag('info', 'proxy', `Refreshed stream url client=${entry.client} videoId=${entry.videoId}`);
     return true;
   } catch {
     return false;
@@ -194,7 +196,7 @@ async function fetchUpstreamChunk(entry, start, end, signal) {
     });
 
   let upstream = await doFetch();
-  if ((upstream.status === 403 || upstream.status === 410) && (await tryRefreshStreamEntry(entry))) {
+  if ((upstream.status === 403 || upstream.status === 410) && (await tryRefreshStreamEntry(entry, start > 0))) {
     upstream = await doFetch();
   }
 
@@ -297,6 +299,10 @@ async function handleStreamProxyRequest(req, res) {
       const chunk = await fetchUpstreamChunk(entry, parsed.start, parsed.chunkEnd, ac.signal);
       if (!chunk.ok) {
         recordDiag('warn', 'proxy', `Upstream failed status=${chunk.status} client=${entry.client} videoId=${entry.videoId} range=${parsed.start}-${parsed.chunkEnd}`);
+        if (chunk.status === 403 && parsed.start >= 524288) {
+          preferMuxedForSession = true;
+          recordDiag('info', 'proxy', `Enabled session-wide muxed itag=18 mode after mid-stream 403 on videoId=${entry.videoId}`);
+        }
         if (chunk.status === 403 || chunk.status === 410) {
           streamTokens.delete(token);
           if (urlToToken.get(entry.url) === token) urlToToken.delete(entry.url);
@@ -525,7 +531,12 @@ app.whenReady().then(async () => {
     await ensureStreamProxy();
     const isForce = Boolean(force);
     const vid = String(videoId || '');
-    const stream = await backend.getStream(vid, isForce, quality || 'high', Boolean(preferMuxed));
+    const useMuxed = Boolean(preferMuxed) || preferMuxedForSession;
+    const stream = await backend.getStream(vid, isForce, quality || 'high', useMuxed);
+    const auClient = detectStreamClient(stream.audioUrl);
+    let auItag = '';
+    try { auItag = new URL(stream.audioUrl).searchParams.get('itag') || ''; } catch {}
+    recordDiag('info', 'stream', `Selected videoId=${vid} client=${auClient} itag=${auItag} muxed=${useMuxed}`);
     const audioUrl = registerProxyUrl(stream.audioUrl, isForce, vid, 'audio');
     const videoUrl = !stream.videoUrl
       ? ''
@@ -609,6 +620,7 @@ app.whenReady().then(async () => {
     shell.openExternal(url);
     return true;
   });
+  ipcMain.handle('potlyfy:import-spotify', (_, rawUrl) => backend.importSpotifyPlaylist(String(rawUrl || '')));
   ipcMain.handle('potlyfy:clear-cache', async () => {
     clearStreamTokens();
     await cache.clear();

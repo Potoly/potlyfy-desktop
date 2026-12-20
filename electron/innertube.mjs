@@ -1611,6 +1611,56 @@ export class PotlyfyBackend {
     return { ...res.data, loggedIn: true };
   }
 
+  async importSpotifyPlaylist(rawUrl) {
+    const m = /open\.spotify\.com\/(?:intl-[a-z-]+\/)?playlist\/([a-zA-Z0-9]+)/i.exec(String(rawUrl || ''));
+    if (!m) return { ok: false, error: 'Paste a valid public Spotify playlist link.' };
+    const playlistId = m[1];
+    try {
+      const embedRes = await fetch(`https://open.spotify.com/embed/playlist/${playlistId}`, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36' }
+      });
+      if (!embedRes.ok) {
+        return { ok: false, error: `Spotify returned HTTP ${embedRes.status}. Make sure the playlist is public.` };
+      }
+      const html = await embedRes.text();
+      const nextDataMatch = /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i.exec(html);
+      if (!nextDataMatch) {
+        return { ok: false, error: 'Could not read tracks from this Spotify playlist.' };
+      }
+      const parsed = JSON.parse(nextDataMatch[1]);
+      const entity = parsed?.props?.pageProps?.state?.data?.entity || {};
+      const title = String(entity?.name || 'Spotify Playlist').trim();
+      const trackList = Array.isArray(entity?.trackList) ? entity.trackList : [];
+      if (!trackList.length) {
+        return { ok: false, error: 'The Spotify playlist is empty or private.' };
+      }
+
+      const matched = [];
+      const seen = new Set();
+      for (const item of trackList.slice(0, 40)) {
+        const tTitle = String(item?.title || '').trim();
+        const tArtist = String(item?.subtitle || '').replace(/\u00a0/g, ' ').trim();
+        if (!tTitle) continue;
+        try {
+          const sr = await this.search(`${tTitle} ${tArtist}`.trim(), 'song');
+          const first = sr?.data?.songs?.[0];
+          if (first && first.videoId && !seen.has(first.videoId)) {
+            seen.add(first.videoId);
+            matched.push(first);
+          }
+        } catch {}
+      }
+      return {
+        ok: true,
+        title,
+        totalSpotify: trackList.length,
+        tracks: matched
+      };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Error importing Spotify playlist.' };
+    }
+  }
+
   async _isPlayableStreamUrl(url) {
     if (!url || typeof url !== 'string') return false;
     // Pula probe em URLs sintéticas de testes unitários

@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld('potlyfy', {
   getDiagReport: () => ipcRenderer.invoke('potlyfy:get-diag-report'),
   openLogFolder: () => ipcRenderer.invoke('potlyfy:open-log-folder'),
   reportIssue: (summary) => ipcRenderer.invoke('potlyfy:report-issue', summary),
+  importSpotifyPlaylist: (url) => ipcRenderer.invoke('potlyfy:import-spotify', url),
   fetchArtDataUrl: (url) => ipcRenderer.invoke('potlyfy:fetch-art', url),
   clearCache: () => ipcRenderer.invoke('potlyfy:clear-cache')
 });

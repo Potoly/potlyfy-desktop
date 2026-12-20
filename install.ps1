@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo       = 'Potoly/potlyfy-desktop'
-$ZipUrl     = "https://github.com/$Repo/releases/latest/download/Potlyfy-Desktop.zip"
+$ZipUrl     = "https://github.com/$Repo/releases/latest/download/Potlyfy-Desktop-v1.0.0-portable.zip"
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Potlyfy-Desktop'
 $TempZip    = Join-Path $env:TEMP ('Potlyfy-Desktop-' + [guid]::NewGuid().ToString('N') + '.zip')
 $StageDir   = Join-Path $env:TEMP ('Potlyfy-Stage-' + [guid]::NewGuid().ToString('N'))

@@ -1,0 +1,882 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  Bell,
+  Clock,
+  Keyboard,
+  Library,
+  LogIn,
+  LogOut,
+  PlayCircle,
+  RotateCcw,
+  SlidersHorizontal,
+  Trash2,
+  X
+} from 'lucide-react';
+import type {
+  AccountInfo,
+  AppearanceSettings,
+  DiagnosticLog,
+  HistoryEntry,
+  MiniPlayerPreset,
+  PlayerSettings,
+  Track
+} from '../types';
+import { DEFAULT_APPEARANCE } from './AppearanceModal';
+import { getStrings } from '../i18n';
+
+export const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
+  audioQuality: 'high',
+  normalizeVolume: false,
+  crossfadeSec: 0,
+  playbackRate: 1,
+  autoplay: true,
+  queuePlayMode: 'all',
+  queueAddMode: 'end',
+  preventDuplicates: true,
+  notifications: false,
+  inlineLyrics: true,
+  showPerfHud: false,
+  language: 'en'
+};
+
+export type SettingsTabId =
+  | 'appearance'
+  | 'playback'
+  | 'history'
+  | 'library'
+  | 'shortcuts'
+  | 'diagnostics';
+
+const MINI_PRESETS: { id: MiniPlayerPreset; label: string; patch: Partial<AppearanceSettings> }[] = [
+  {
+    id: 'default',
+    label: 'Padrão',
+    patch: { miniPreset: 'default', blur: 14, opacity: 0.76, miniHeight: 74, miniRadius: 24, miniMargin: 12, glassBorder: 12, glassGlow: 32 }
+  },
+  {
+    id: 'crystal',
+    label: 'Vidro Cristal',
+    patch: { miniPreset: 'crystal', blur: 20, opacity: 0.36, miniHeight: 72, miniRadius: 28, miniMargin: 14, glassBorder: 30, glassGlow: 42 }
+  },
+  {
+    id: 'dark-panel',
+    label: 'Painel Escuro',
+    patch: { miniPreset: 'dark-panel', blur: 6, opacity: 0.92, miniHeight: 70, miniRadius: 16, miniMargin: 8, glassBorder: 8, glassGlow: 10 }
+  }
+];
+
+const SHORTCUTS = [
+  { keys: 'Espaço', desc: 'Reproduzir / Pausar' },
+  { keys: 'N', desc: 'Próxima faixa' },
+  { keys: 'P', desc: 'Faixa anterior' },
+  { keys: 'S', desc: 'Alternar modo aleatório' },
+  { keys: 'R', desc: 'Alternar repetição' },
+  { keys: 'M', desc: 'Ativar / desativar mudo' },
+  { keys: 'Esc', desc: 'Recolher player / fechar diálogo' },
+  { keys: 'Ctrl + K', desc: 'Focar na busca' },
+  { keys: 'Ctrl + Shift + P', desc: 'Abrir Aparência do Potlyfy' }
+];
+
+const SLEEP_OPTIONS = [
+  { min: 0, label: 'Desligado' },
+  { min: 15, label: '15 min' },
+  { min: 30, label: '30 min' },
+  { min: 45, label: '45 min' },
+  { min: 60, label: '60 min' },
+  { min: 90, label: '90 min' }
+];
+
+export interface SettingsModalProps {
+  open: boolean;
+  initialTab?: SettingsTabId;
+  appearance: AppearanceSettings;
+  settings: PlayerSettings;
+  account: AccountInfo;
+  history: HistoryEntry[];
+  queue: Track[];
+  lastLoadMs: number | null;
+  logs: DiagnosticLog[];
+  sleepRemainingSec: number;
+  onChangeAppearance: (next: AppearanceSettings) => void;
+  onChangeSettings: (next: PlayerSettings) => void;
+  onSetSleepTimer: (minutes: number) => void;
+  onReplayHistory: (track: Track) => void;
+  onRemoveHistoryItem: (playedAt: number, videoId?: string) => void;
+  onClearHistory: () => void;
+  onSyncHistory?: () => void;
+  historyLoading?: boolean;
+  onRemoveQueueDuplicates: () => number;
+  onRefreshLibrary: () => void;
+  onLogin: () => void;
+  onLogout: () => void;
+  onResetAll: () => void;
+  onClearCache: () => void;
+  onClose: () => void;
+}
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function formatSleepCountdown(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  open,
+  initialTab = 'appearance',
+  appearance,
+  settings,
+  account,
+  history,
+  queue,
+  lastLoadMs,
+  logs,
+  sleepRemainingSec,
+  onChangeAppearance,
+  onChangeSettings,
+  onSetSleepTimer,
+  onReplayHistory,
+  onRemoveHistoryItem,
+  onClearHistory,
+  onSyncHistory,
+  historyLoading = false,
+  onRemoveQueueDuplicates,
+  onRefreshLibrary,
+  onLogin,
+  onLogout,
+  onResetAll,
+  onClearCache,
+  onClose
+}) => {
+  const [tab, setTab] = useState<SettingsTabId>(initialTab);
+  const [dupMessage, setDupMessage] = useState<string>('');
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (open) setTab(initialTab);
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (open) {
+      if (!wasOpenRef.current) {
+        triggerRef.current =
+          document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      }
+      wasOpenRef.current = true;
+      const dialog = dialogRef.current;
+      if (dialog) {
+        const focusables = dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+        if (focusables.length > 0) focusables[0].focus();
+        else dialog.focus();
+      }
+    } else if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      const trigger = triggerRef.current;
+      triggerRef.current = null;
+      if (trigger && typeof trigger.focus === 'function' && trigger.isConnected) {
+        trigger.focus();
+      }
+    }
+  }, [open]);
+
+  const queueDuplicateCount = useMemo(() => {
+    const seen = new Set<string>();
+    let dups = 0;
+    for (const t of queue) {
+      if (seen.has(t.videoId)) dups++;
+      else seen.add(t.videoId);
+    }
+    return dups;
+  }, [queue]);
+
+  if (!open) return null;
+
+  const handleKeyDown: React.KeyboardEventHandler<HTMLDivElement> = e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const dialog = dialogRef.current;
+      if (!dialog) return;
+      const focusables = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        el => el.tabIndex !== -1
+      );
+      if (!focusables.length) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey && (active === first || !dialog.contains(active))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (active === last || !dialog.contains(active))) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  };
+
+  const s = getStrings(settings.language);
+  const tabs: { id: SettingsTabId; label: string; icon: React.ReactNode }[] = [
+    { id: 'appearance', label: s.tabAppearance, icon: <SlidersHorizontal size={15} /> },
+    { id: 'playback', label: s.tabPlayback, icon: <PlayCircle size={15} /> },
+    { id: 'history', label: `${s.tabHistory} (${history.length})`, icon: <Clock size={15} /> },
+    { id: 'library', label: s.tabLibrary, icon: <Library size={15} /> },
+    { id: 'shortcuts', label: s.tabShortcuts, icon: <Keyboard size={15} /> },
+    { id: 'diagnostics', label: s.tabDiagnostics, icon: <Activity size={15} /> }
+  ];
+
+  const miniHeight = appearance.miniHeight ?? 74;
+  const miniRadius = appearance.miniRadius ?? 24;
+  const miniMargin = appearance.miniMargin ?? 12;
+  const glassBorder = appearance.glassBorder ?? 12;
+  const glassGlow = appearance.glassGlow ?? 32;
+  const theme = appearance.theme === 'matte-black' ? 'matte-black' : 'dark-frosted';
+
+  return (
+    <div className="modal-backdrop" onClick={onClose} onKeyDown={handleKeyDown}>
+      <div
+        ref={dialogRef}
+        className="modal-card settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-modal-title"
+        tabIndex={-1}
+        onClick={e => e.stopPropagation()}
+      >
+        <div className="settings-header">
+          <div>
+            <h2 id="settings-modal-title">{s.settingsTitle}</h2>
+            <p className="settings-subtitle">{s.settingsSubtitle}</p>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={onClose}
+            aria-label="Fechar configurações"
+            title="Fechar (Esc)"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="settings-shell">
+          <nav className="settings-nav" aria-label="Seções de configurações">
+            {tabs.map(item => (
+              <button
+                key={item.id}
+                type="button"
+                className={`settings-nav-item${tab === item.id ? ' active' : ''}`}
+                onClick={() => setTab(item.id)}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            ))}
+          </nav>
+
+          <div className="settings-content">
+            {tab === 'appearance' && (
+              <div className="settings-section">
+                <h3>{s.appearanceHeading}</h3>
+
+                <div className="settings-row">
+                  <span>{s.language}</span>
+                  <div className="segmented-control">
+                    <button
+                      type="button"
+                      className={(settings.language ?? 'en') === 'en' ? 'active' : ''}
+                      onClick={() => onChangeSettings({ ...settings, language: 'en' })}
+                    >
+                      English
+                    </button>
+                    <button
+                      type="button"
+                      className={settings.language === 'pt' ? 'active' : ''}
+                      onClick={() => onChangeSettings({ ...settings, language: 'pt' })}
+                    >
+                      Português
+                    </button>
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <span>{s.theme}</span>
+                  <div className="segmented-control">
+                    <button
+                      type="button"
+                      className={theme === 'dark-frosted' ? 'active' : ''}
+                      onClick={() => onChangeAppearance({ ...appearance, theme: 'dark-frosted' })}
+                    >
+                      {s.themeDarkFrosted}
+                    </button>
+                    <button
+                      type="button"
+                      className={theme === 'matte-black' ? 'active' : ''}
+                      onClick={() => onChangeAppearance({ ...appearance, theme: 'matte-black' })}
+                    >
+                      {s.themeMatteBlack}
+                    </button>
+                  </div>
+                </div>
+
+                <label className="modal-row">
+                  <span>{s.dynamicColors}</span>
+                  <input
+                    type="checkbox"
+                    checked={appearance.dynamic}
+                    onChange={e => onChangeAppearance({ ...appearance, dynamic: e.target.checked })}
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>{s.inlineLyrics}</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.inlineLyrics}
+                    onChange={e => onChangeSettings({ ...settings, inlineLyrics: e.target.checked })}
+                  />
+                </label>
+
+                <div className="settings-group-label">{s.miniPlayerStyle}</div>
+                <div className="preset-grid">
+                  {MINI_PRESETS.map(p => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={`pill-btn${(appearance.miniPreset ?? 'default') === p.id ? ' primary' : ''}`}
+                      onClick={() => onChangeAppearance({ ...appearance, ...p.patch })}
+                    >
+                      {p.id === 'default'
+                        ? s.presetDefault
+                        : p.id === 'crystal'
+                          ? s.presetCrystal
+                          : s.presetDarkPanel}
+                    </button>
+                  ))}
+                </div>
+
+                <label className="modal-row">
+                  <span>Iluminação ambiente</span>
+                  <span>{appearance.light}</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={5}
+                    step={0.5}
+                    value={appearance.light}
+                    onChange={e => onChangeAppearance({ ...appearance, light: Number(e.target.value) })}
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>Desfoque Liquid Glass</span>
+                  <span>{appearance.blur}px</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={28}
+                    step={1}
+                    value={appearance.blur}
+                    onChange={e => onChangeAppearance({ ...appearance, blur: Number(e.target.value) })}
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>Opacidade do player</span>
+                  <span>{Math.round(appearance.opacity * 100)}%</span>
+                  <input
+                    type="range"
+                    min={0.25}
+                    max={0.95}
+                    step={0.01}
+                    value={appearance.opacity}
+                    onChange={e => onChangeAppearance({ ...appearance, opacity: Number(e.target.value) })}
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>Altura do mini-player</span>
+                  <span>{miniHeight}px</span>
+                  <input
+                    type="range"
+                    min={64}
+                    max={92}
+                    step={2}
+                    value={miniHeight}
+                    onChange={e => onChangeAppearance({ ...appearance, miniHeight: Number(e.target.value) })}
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>Arredondamento</span>
+                  <span>{miniRadius}px</span>
+                  <input
+                    type="range"
+                    min={10}
+                    max={40}
+                    step={2}
+                    value={miniRadius}
+                    onChange={e => onChangeAppearance({ ...appearance, miniRadius: Number(e.target.value) })}
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>Margem inferior</span>
+                  <span>{miniMargin}px</span>
+                  <input
+                    type="range"
+                    min={4}
+                    max={28}
+                    step={2}
+                    value={miniMargin}
+                    onChange={e => onChangeAppearance({ ...appearance, miniMargin: Number(e.target.value) })}
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>Borda e brilho do vidro</span>
+                  <span>{glassBorder}% / {glassGlow}%</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={50}
+                    step={2}
+                    value={glassBorder}
+                    onChange={e =>
+                      onChangeAppearance({
+                        ...appearance,
+                        glassBorder: Number(e.target.value),
+                        glassGlow: Math.min(80, Number(e.target.value) * 2)
+                      })
+                    }
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>Altura do Liquid Wave</span>
+                  <span>{appearance.wave}%</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={150}
+                    step={5}
+                    value={appearance.wave}
+                    onChange={e => onChangeAppearance({ ...appearance, wave: Number(e.target.value) })}
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>Taxa de quadros da onda</span>
+                  <span>{appearance.fps} fps</span>
+                  <input
+                    type="range"
+                    min={15}
+                    max={60}
+                    step={5}
+                    value={appearance.fps}
+                    onChange={e => onChangeAppearance({ ...appearance, fps: Number(e.target.value) })}
+                  />
+                </label>
+
+                <div className="settings-inline-actions">
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => onChangeAppearance(DEFAULT_APPEARANCE)}
+                  >
+                    <RotateCcw size={14} />
+                    <span>Restaurar aparência padrão</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {tab === 'playback' && (
+              <div className="settings-section">
+                <h3>{s.playbackHeading}</h3>
+
+                <label className="settings-row">
+                  <span>{s.audioQuality}</span>
+                  <select
+                    className="settings-select"
+                    value={settings.audioQuality}
+                    onChange={e =>
+                      onChangeSettings({
+                        ...settings,
+                        audioQuality: e.target.value as PlayerSettings['audioQuality']
+                      })
+                    }
+                  >
+                    <option value="auto">{s.qualityAuto}</option>
+                    <option value="high">{s.qualityHigh}</option>
+                    <option value="normal">{s.qualityNormal}</option>
+                    <option value="low">{s.qualityLow}</option>
+                  </select>
+                </label>
+
+                <label className="modal-row">
+                  <span>{s.normalizeVolume}</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.normalizeVolume}
+                    onChange={e =>
+                      onChangeSettings({ ...settings, normalizeVolume: e.target.checked })
+                    }
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>{s.crossfade}</span>
+                  <span>{settings.crossfadeSec === 0 ? s.off : `${settings.crossfadeSec}s`}</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={12}
+                    step={1}
+                    value={settings.crossfadeSec}
+                    onChange={e =>
+                      onChangeSettings({ ...settings, crossfadeSec: Number(e.target.value) })
+                    }
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>{s.playbackSpeed}</span>
+                  <span>{settings.playbackRate.toFixed(2).replace(/\.00$/, '')}x</span>
+                  <input
+                    type="range"
+                    min={0.75}
+                    max={2}
+                    step={0.05}
+                    value={settings.playbackRate}
+                    onChange={e =>
+                      onChangeSettings({ ...settings, playbackRate: Number(e.target.value) })
+                    }
+                  />
+                </label>
+
+                <label className="modal-row">
+                  <span>{s.autoplay}</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoplay}
+                    onChange={e => onChangeSettings({ ...settings, autoplay: e.target.checked })}
+                  />
+                </label>
+
+                <div className="settings-group-label">
+                  {s.sleepTimer}
+                  {sleepRemainingSec > 0 && (
+                    <span className="settings-badge">{formatSleepCountdown(sleepRemainingSec)}</span>
+                  )}
+                </div>
+                <div className="preset-grid">
+                  {SLEEP_OPTIONS.map(opt => (
+                    <button
+                      key={opt.min}
+                      type="button"
+                      className={`pill-btn compact${opt.min === 0 && sleepRemainingSec === 0 ? ' primary' : ''}`}
+                      onClick={() => onSetSleepTimer(opt.min)}
+                    >
+                      {opt.min === 0 ? s.off : opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <h3>{s.queueHeading}</h3>
+                <div className="settings-row">
+                  <span>{s.onTrackClick}</span>
+                  <div className="segmented-control">
+                    <button
+                      type="button"
+                      className={settings.queuePlayMode === 'all' ? 'active' : ''}
+                      onClick={() => onChangeSettings({ ...settings, queuePlayMode: 'all' })}
+                    >
+                      {s.playAllQueue}
+                    </button>
+                    <button
+                      type="button"
+                      className={settings.queuePlayMode === 'single' ? 'active' : ''}
+                      onClick={() => onChangeSettings({ ...settings, queuePlayMode: 'single' })}
+                    >
+                      {s.playSingle}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="settings-row">
+                  <span>{s.queueInsert}</span>
+                  <div className="segmented-control">
+                    <button
+                      type="button"
+                      className={settings.queueAddMode === 'end' ? 'active' : ''}
+                      onClick={() => onChangeSettings({ ...settings, queueAddMode: 'end' })}
+                    >
+                      {s.insertEnd}
+                    </button>
+                    <button
+                      type="button"
+                      className={settings.queueAddMode === 'next' ? 'active' : ''}
+                      onClick={() => onChangeSettings({ ...settings, queueAddMode: 'next' })}
+                    >
+                      {s.insertNext}
+                    </button>
+                  </div>
+                </div>
+
+                <label className="modal-row">
+                  <span>{s.preventDuplicates}</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.preventDuplicates}
+                    onChange={e =>
+                      onChangeSettings({ ...settings, preventDuplicates: e.target.checked })
+                    }
+                  />
+                </label>
+              </div>
+            )}
+
+            {tab === 'history' && (
+              <div className="settings-section">
+                <div className="settings-row-between">
+                  <h3>{s.historyHeading}</h3>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {account.loggedIn && onSyncHistory && (
+                      <button
+                        type="button"
+                        className="pill-btn compact"
+                        onClick={onSyncHistory}
+                        disabled={historyLoading}
+                      >
+                        {historyLoading ? s.syncing : s.syncYouTube}
+                      </button>
+                    )}
+                    {history.length > 0 && (
+                      <button type="button" className="pill-btn compact" onClick={onClearHistory}>
+                        <Trash2 size={13} />
+                        <span>{s.clearHistory}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {historyLoading && history.length === 0 ? (
+                  <p className="settings-muted">{s.historyLoading}</p>
+                ) : history.length === 0 ? (
+                  <p className="settings-muted">
+                    {account.loggedIn ? s.historyEmptyAuth : s.historyEmptyAnon}
+                  </p>
+                ) : (
+                  <div className="settings-history-list">
+                    {history.map((item, idx) => (
+                      <div key={`${item.track.videoId}-${item.playedAt}-${idx}`} className="settings-history-row">
+                        <img src={item.track.cover || undefined} alt="" className="settings-history-cover" />
+                        <div className="settings-history-meta">
+                          <strong>{item.track.title}</strong>
+                          <span>
+                            {item.track.artists} ·{' '}
+                            {item.playedAt > 0
+                              ? new Date(item.playedAt).toLocaleTimeString('pt-BR', {
+                                  hour: '2-digit',
+                                  minute: '2-digit'
+                                })
+                              : 'YouTube Music'}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="pill-btn compact"
+                          onClick={() => onReplayHistory(item.track)}
+                        >
+                          Tocar
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn tiny"
+                          onClick={() => onRemoveHistoryItem(item.playedAt, item.track.videoId)}
+                          aria-label={`Remover ${item.track.title} do histórico`}
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tab === 'library' && (
+              <div className="settings-section">
+                <h3>Conta Google</h3>
+                <div className="account-card">
+                  {account.loggedIn && account.avatar ? (
+                    <img src={account.avatar} alt={account.name} className="account-card-avatar" />
+                  ) : (
+                    <div className="account-card-avatar placeholder">
+                      {(account.name || 'G').slice(0, 1).toUpperCase()}
+                    </div>
+                  )}
+                  <div className="account-card-info">
+                    <strong>{account.loggedIn ? account.name || 'Conta Google' : 'Não conectado'}</strong>
+                    <span>
+                      {account.loggedIn
+                        ? account.email || account.handle || 'Conectado ao YouTube Music'
+                        : 'Entre para sincronizar playlists, curtidas e biblioteca.'}
+                    </span>
+                  </div>
+                  {account.loggedIn ? (
+                    <button type="button" className="pill-btn" onClick={onLogout}>
+                      <LogOut size={14} />
+                      <span>Desconectar</span>
+                    </button>
+                  ) : (
+                    <button type="button" className="pill-btn primary" onClick={onLogin}>
+                      <LogIn size={14} />
+                      <span>Entrar</span>
+                    </button>
+                  )}
+                </div>
+
+                <h3>Biblioteca e Fila</h3>
+                <p className="settings-muted">
+                  O Potlyfy Native usa apenas cache temporário em memória/disco para agilizar a reprodução — nenhum arquivo de música é baixado permanentemente.
+                </p>
+
+                <div className="settings-inline-actions">
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => {
+                      const removed = onRemoveQueueDuplicates();
+                      setDupMessage(
+                        removed > 0
+                          ? `${removed} ${removed === 1 ? 'duplicata removida' : 'duplicatas removidas'} da fila.`
+                          : 'Nenhuma duplicata encontrada na fila atual.'
+                      );
+                    }}
+                  >
+                    Verificar duplicatas ({queueDuplicateCount})
+                  </button>
+                  <button type="button" className="pill-btn" onClick={onRefreshLibrary}>
+                    Re-sincronizar biblioteca
+                  </button>
+                </div>
+                {dupMessage && <p className="settings-feedback">{dupMessage}</p>}
+              </div>
+            )}
+
+            {tab === 'shortcuts' && (
+              <div className="settings-section">
+                <h3>
+                  <Bell size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                  Notificações
+                </h3>
+                <label className="modal-row">
+                  <span>Avisar quando uma nova faixa começar</span>
+                  <input
+                    type="checkbox"
+                    checked={settings.notifications}
+                    onChange={e =>
+                      onChangeSettings({ ...settings, notifications: e.target.checked })
+                    }
+                  />
+                </label>
+
+                <h3>Atalhos de teclado</h3>
+                <div className="shortcuts-list">
+                  {SHORTCUTS.map(s => (
+                    <div key={s.keys} className="shortcut-row">
+                      <span>{s.desc}</span>
+                      <kbd>{s.keys}</kbd>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {tab === 'diagnostics' && (
+              <div className="settings-section">
+                <h3>{s.diagnosticsHeading}</h3>
+                <label className="modal-row">
+                  <span>{s.showPerfHud}</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.showPerfHud)}
+                    onChange={e =>
+                      onChangeSettings({ ...settings, showPerfHud: e.target.checked })
+                    }
+                  />
+                </label>
+                <div className="diag-grid">
+                  <div className="diag-card">
+                    <span>Versão</span>
+                    <strong>Potlyfy Native 1.0</strong>
+                  </div>
+                  <div className="diag-card">
+                    <span>Última resposta</span>
+                    <strong>{lastLoadMs !== null ? `${lastLoadMs} ms` : '—'}</strong>
+                  </div>
+                  <div className="diag-card">
+                    <span>Faixas na fila</span>
+                    <strong>{queue.length}</strong>
+                  </div>
+                  <div className="diag-card">
+                    <span>Histórico</span>
+                    <strong>{history.length}</strong>
+                  </div>
+                </div>
+
+                <h3>Logs recentes</h3>
+                <div className="diag-logs">
+                  {logs.length === 0 ? (
+                    <div className="settings-muted">Nenhum evento registrado ainda.</div>
+                  ) : (
+                    logs.slice(-20).reverse().map((l, idx) => (
+                      <div key={`${l.ts}-${idx}`} className={`diag-log-line ${l.level}`}>
+                        <span>
+                          {new Date(l.ts).toLocaleTimeString('pt-BR', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit'
+                          })}
+                        </span>
+                        <span>{l.message}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div className="settings-inline-actions">
+                  <button type="button" className="pill-btn" onClick={onClearCache}>
+                    Limpar Cache
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="settings-footer">
+          <button type="button" className="pill-btn" onClick={onResetAll}>
+            {s.restoreDefaults}
+          </button>
+          <button type="button" className="pill-btn primary" onClick={onClose}>
+            {s.close}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

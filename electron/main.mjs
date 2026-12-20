@@ -1,0 +1,584 @@
+import { app, BrowserWindow, ipcMain, nativeImage, net, session } from 'electron';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DiskRamCache } from './cache.mjs';
+import { PotlyfyBackend } from './innertube.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+
+const CHUNK_BYTES = 524288; // 512 KB bounded upstream range chunks
+const STREAM_TOKEN_TTL_MS = 30 * 60_000;
+const MAX_STREAM_TOKENS = 200;
+
+app.setAppUserModelId('com.potlyfy.native');
+
+let mainWin = null;
+let backend = null;
+let cache = null;
+
+const streamTokens = new Map(); // token -> { url, client, expiresAt, totalSize, contentType }
+const urlToToken = new Map();
+let streamProxyServer = null;
+let streamProxyPort = 0;
+let streamProxyPromise = null;
+let streamPruneTimer = null;
+
+function pruneStreamTokens() {
+  const now = Date.now();
+  for (const [token, entry] of streamTokens) {
+    if (now >= entry.expiresAt) {
+      streamTokens.delete(token);
+      if (urlToToken.get(entry.url) === token) urlToToken.delete(entry.url);
+    }
+  }
+  while (streamTokens.size > MAX_STREAM_TOKENS) {
+    const oldest = streamTokens.entries().next().value;
+    if (!oldest) break;
+    const [token, entry] = oldest;
+    streamTokens.delete(token);
+    if (urlToToken.get(entry.url) === token) urlToToken.delete(entry.url);
+  }
+}
+
+function clearStreamTokens() {
+  streamTokens.clear();
+  urlToToken.clear();
+}
+
+function detectStreamClient(rawUrl) {
+  try {
+    return new URL(rawUrl).searchParams.get('c') || '';
+  } catch {
+    return '';
+  }
+}
+
+function getUpstreamHeaders(entry, start, end) {
+  const ua = entry.client === 'IOS'
+    ? 'com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X)'
+    : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
+  return {
+    Range: `bytes=${start}-${end}`,
+    'User-Agent': ua
+  };
+}
+
+function parseContentRange(header) {
+  if (!header) return null;
+  const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(header.trim());
+  if (!m) return null;
+  return {
+    start: Number(m[1]),
+    end: Number(m[2]),
+    total: m[3] === '*' ? null : Number(m[3])
+  };
+}
+
+function parseIncomingRange(rangeHeader, totalSize) {
+  if (!rangeHeader) return null;
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!m) return { invalid: true };
+
+  if (m[1] !== '') {
+    const start = Number(m[1]);
+    const reqEnd = m[2] !== '' ? Number(m[2]) : null;
+    if (!Number.isFinite(start) || start < 0) return { invalid: true };
+    if (reqEnd !== null && (!Number.isFinite(reqEnd) || reqEnd < start)) return { invalid: true };
+    if (totalSize !== null && start >= totalSize) return { invalid: true };
+
+    let chunkEnd = reqEnd !== null ? Math.min(reqEnd, start + CHUNK_BYTES - 1) : start + CHUNK_BYTES - 1;
+    if (totalSize !== null) chunkEnd = Math.min(chunkEnd, totalSize - 1);
+    return { start, chunkEnd };
+  }
+
+  if (m[2] !== '') {
+    const suffix = Number(m[2]);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { invalid: true };
+    if (totalSize === null) return { needsSize: true };
+    if (totalSize <= 0) return { invalid: true };
+    const start = Math.max(0, totalSize - suffix);
+    const chunkEnd = Math.min(totalSize - 1, start + CHUNK_BYTES - 1);
+    return { start, chunkEnd };
+  }
+
+  return { invalid: true };
+}
+
+function waitForDrainOrClose(res, signal) {
+  if (signal.aborted || res.destroyed || !res.writable) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const cleanup = () => {
+      res.off('drain', onDrain);
+      res.off('close', onClose);
+      res.off('error', onClose);
+      signal.removeEventListener('abort', onClose);
+    };
+    const onDrain = () => { cleanup(); resolve(true); };
+    const onClose = () => { cleanup(); resolve(false); };
+    res.once('drain', onDrain);
+    res.once('close', onClose);
+    res.once('error', onClose);
+    signal.addEventListener('abort', onClose, { once: true });
+  });
+}
+
+async function tryRefreshStreamEntry(entry) {
+  if (!entry?.videoId || entry.refreshed || !backend) return false;
+  entry.refreshed = true;
+  try {
+    const fresh = await backend.getStream(entry.videoId, true);
+    const nextUrl = entry.kind === 'video' ? (fresh?.videoUrl || fresh?.audioUrl) : fresh?.audioUrl;
+    if (!nextUrl || nextUrl === entry.url) return false;
+    if (urlToToken.get(entry.url) === entry.token) urlToToken.delete(entry.url);
+    entry.url = nextUrl;
+    entry.client = detectStreamClient(nextUrl);
+    entry.expiresAt = Date.now() + STREAM_TOKEN_TTL_MS;
+    if (entry.token) urlToToken.set(nextUrl, entry.token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchUpstreamChunk(entry, start, end, signal) {
+  const doFetch = () =>
+    fetch(entry.url, {
+      method: 'GET',
+      headers: getUpstreamHeaders(entry, start, end),
+      signal
+    });
+
+  let upstream = await doFetch();
+  if ((upstream.status === 403 || upstream.status === 410) && (await tryRefreshStreamEntry(entry))) {
+    upstream = await doFetch();
+  }
+
+  if (!upstream.ok) {
+    return { ok: false, status: upstream.status };
+  }
+
+  const buf = Buffer.from(await upstream.arrayBuffer());
+  const cr = parseContentRange(upstream.headers.get('content-range'));
+  const contentType = upstream.headers.get('content-type') || entry.contentType || 'application/octet-stream';
+  entry.contentType = contentType;
+
+  if (cr) {
+    if (cr.total !== null) entry.totalSize = cr.total;
+    const actualStart = cr.start;
+    const actualEnd = buf.byteLength > 0 ? actualStart + buf.byteLength - 1 : cr.end;
+    const total = cr.total !== null ? cr.total : (entry.totalSize ?? actualEnd + 1);
+    return { ok: true, status: 206, buf, actualStart, actualEnd, total, contentType };
+  }
+
+  const cl = Number(upstream.headers.get('content-length'));
+  const total = Number.isFinite(cl) && cl > 0 ? cl : buf.byteLength;
+  if (upstream.status === 200 && total > 0) entry.totalSize = total;
+  if (start >= buf.byteLength) {
+    return { ok: false, status: 416, total };
+  }
+  const actualEnd = Math.min(end, buf.byteLength - 1);
+  const sliced = buf.subarray(start, actualEnd + 1);
+  return { ok: true, status: 206, buf: sliced, actualStart: start, actualEnd, total, contentType };
+}
+
+async function handleStreamProxyRequest(req, res) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { Allow: 'GET, HEAD' });
+    res.end();
+    return;
+  }
+
+  let pathname = '';
+  try {
+    pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+  } catch {
+    res.writeHead(400);
+    res.end();
+    return;
+  }
+
+  const match = /^\/stream\/([a-zA-Z0-9-]+)$/.exec(pathname);
+  if (!match) {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+
+  const token = match[1];
+  const entry = streamTokens.get(token);
+  if (!entry || Date.now() >= entry.expiresAt) {
+    if (entry) {
+      streamTokens.delete(token);
+      if (urlToToken.get(entry.url) === token) urlToToken.delete(entry.url);
+    }
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+
+  const ac = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) ac.abort();
+  });
+
+  const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+
+  try {
+    if (rangeHeader) {
+      let parsed = parseIncomingRange(rangeHeader, entry.totalSize);
+      if (parsed?.needsSize) {
+        const probe = await fetchUpstreamChunk(entry, 0, 0, ac.signal);
+        if (!probe.ok) {
+          if (probe.status === 403 || probe.status === 410) {
+            streamTokens.delete(token);
+            if (urlToToken.get(entry.url) === token) urlToToken.delete(entry.url);
+          }
+          const headers = probe.status === 416 && probe.total != null ? { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes */${probe.total}` } : undefined;
+          res.writeHead(probe.status === 403 || probe.status === 416 ? probe.status : 502, headers);
+          res.end();
+          return;
+        }
+        if (entry.totalSize === null && probe.total != null) entry.totalSize = probe.total;
+        parsed = parseIncomingRange(rangeHeader, entry.totalSize);
+      }
+      if (!parsed || parsed.invalid || parsed.needsSize) {
+        const headers = { 'Accept-Ranges': 'bytes' };
+        if (entry.totalSize !== null) headers['Content-Range'] = `bytes */${entry.totalSize}`;
+        res.writeHead(416, headers);
+        res.end();
+        return;
+      }
+
+      const chunk = await fetchUpstreamChunk(entry, parsed.start, parsed.chunkEnd, ac.signal);
+      if (!chunk.ok) {
+        if (chunk.status === 403 || chunk.status === 410) {
+          streamTokens.delete(token);
+          if (urlToToken.get(entry.url) === token) urlToToken.delete(entry.url);
+        }
+        const headers = chunk.status === 416 && (chunk.total ?? entry.totalSize) != null
+          ? { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes */${chunk.total ?? entry.totalSize}` }
+          : undefined;
+        res.writeHead(chunk.status === 403 || chunk.status === 416 ? chunk.status : 502, headers);
+        res.end();
+        return;
+      }
+
+      res.writeHead(206, {
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${chunk.actualStart}-${chunk.actualEnd}/${chunk.total}`,
+        'Content-Length': String(chunk.buf.byteLength),
+        'Content-Type': chunk.contentType,
+        'Cache-Control': 'no-store'
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+      } else {
+        res.end(chunk.buf);
+      }
+      return;
+    }
+
+    // No Range header
+    if (req.method === 'HEAD') {
+      if (entry.totalSize === null) {
+        const probe = await fetchUpstreamChunk(entry, 0, 0, ac.signal);
+        if (!probe.ok) {
+          res.writeHead(probe.status === 403 ? 403 : 502);
+          res.end();
+          return;
+        }
+      }
+      res.writeHead(200, {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(entry.totalSize || 0),
+        'Content-Type': entry.contentType || 'application/octet-stream',
+        'Cache-Control': 'no-store'
+      });
+      res.end();
+      return;
+    }
+
+    let cursor = 0;
+    const first = await fetchUpstreamChunk(entry, 0, CHUNK_BYTES - 1, ac.signal);
+    if (!first.ok) {
+      if (first.status === 403 || first.status === 410) {
+        streamTokens.delete(token);
+        if (urlToToken.get(entry.url) === token) urlToToken.delete(entry.url);
+      }
+      res.writeHead(first.status === 403 ? 403 : 502);
+      res.end();
+      return;
+    }
+
+    res.writeHead(200, {
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(first.total),
+      'Content-Type': first.contentType,
+      'Cache-Control': 'no-store'
+    });
+    res.write(first.buf);
+    cursor = first.actualEnd + 1;
+
+    while (cursor < first.total && !ac.signal.aborted && !res.destroyed && res.writable) {
+      const nextEnd = Math.min(first.total - 1, cursor + CHUNK_BYTES - 1);
+      const next = await fetchUpstreamChunk(entry, cursor, nextEnd, ac.signal);
+      if (!next.ok || next.buf.byteLength === 0) break;
+      if (ac.signal.aborted || res.destroyed || !res.writable) break;
+      if (!res.write(next.buf)) {
+        const canContinue = await waitForDrainOrClose(res, ac.signal);
+        if (!canContinue) break;
+      }
+      cursor = next.actualEnd + 1;
+    }
+    if (!res.writableEnded && !res.destroyed) res.end();
+  } catch (err) {
+    if (err?.name === 'AbortError' || ac.signal.aborted) return;
+    if (!res.headersSent) {
+      res.writeHead(502);
+      res.end();
+    } else if (!res.writableEnded) {
+      res.destroy();
+    }
+  }
+}
+
+async function ensureStreamProxy() {
+  if (streamProxyPort) return streamProxyPort;
+  if (streamProxyPromise) return streamProxyPromise;
+
+  streamProxyPromise = new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      handleStreamProxyRequest(req, res).catch(() => {
+        if (!res.headersSent) {
+          res.writeHead(500);
+          res.end();
+        }
+      });
+    });
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      streamProxyServer = server;
+      streamProxyPort = typeof addr === 'object' && addr ? addr.port : 0;
+      if (!streamPruneTimer) {
+        streamPruneTimer = setInterval(pruneStreamTokens, 5 * 60_000);
+        streamPruneTimer.unref?.();
+      }
+      resolve(streamProxyPort);
+    });
+  }).finally(() => {
+    streamProxyPromise = null;
+  });
+
+  return streamProxyPromise;
+}
+
+function registerProxyUrl(rawUrl, force = false, videoId = '', kind = 'audio') {
+  if (!rawUrl || !streamProxyPort) return rawUrl;
+  const now = Date.now();
+  if (!force) {
+    const existingToken = urlToToken.get(rawUrl);
+    if (existingToken) {
+      const existing = streamTokens.get(existingToken);
+      if (existing && existing.expiresAt - now > 60_000) {
+        existing.expiresAt = now + STREAM_TOKEN_TTL_MS;
+        if (videoId && !existing.videoId) existing.videoId = videoId;
+        return `http://127.0.0.1:${streamProxyPort}/stream/${existingToken}`;
+      }
+    }
+  }
+
+  pruneStreamTokens();
+  const token = crypto.randomUUID();
+  streamTokens.set(token, {
+    token,
+    videoId,
+    kind,
+    refreshed: false,
+    url: rawUrl,
+    client: detectStreamClient(rawUrl),
+    expiresAt: now + STREAM_TOKEN_TTL_MS,
+    totalSize: null,
+    contentType: ''
+  });
+  urlToToken.set(rawUrl, token);
+  return `http://127.0.0.1:${streamProxyPort}/stream/${token}`;
+}
+
+function closeStreamProxy() {
+  clearStreamTokens();
+  if (streamPruneTimer) {
+    clearInterval(streamPruneTimer);
+    streamPruneTimer = null;
+  }
+  if (streamProxyServer) {
+    try { streamProxyServer.close(); } catch {}
+    streamProxyServer = null;
+    streamProxyPort = 0;
+  }
+}
+
+async function getMusicCookieString() {
+  const cookies = await session.defaultSession.cookies.get({ url: 'https://music.youtube.com' });
+  if (!cookies.length) return '';
+  return cookies.map(c => `${c.name}=${c.value}`).join('; ');
+}
+
+function createWindow() {
+  mainWin = new BrowserWindow({
+    width: 1360,
+    height: 860,
+    minWidth: 880,
+    minHeight: 600,
+    backgroundColor: '#0b0b0e',
+    icon: path.join(ROOT, 'assets', 'Potlyfy-Red.ico'),
+    title: 'Potlyfy',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#0b0b0e',
+      symbolColor: '#f5f6f8',
+      height: 36
+    },
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true
+    }
+  });
+
+  if (process.env.VITE_DEV_SERVER_URL) {
+    mainWin.loadURL(process.env.VITE_DEV_SERVER_URL);
+  } else {
+    mainWin.loadFile(path.join(ROOT, 'dist', 'index.html'));
+  }
+}
+
+app.whenReady().then(async () => {
+  cache = new DiskRamCache(path.join(app.getPath('userData'), 'cache'));
+  backend = new PotlyfyBackend(cache, getMusicCookieString);
+  await ensureStreamProxy().catch(() => {});
+
+  ipcMain.handle('potlyfy:auth-status', () => backend.isLoggedIn());
+  ipcMain.handle('potlyfy:account-info', (_, force) => backend.getAccountInfo(Boolean(force)));
+  ipcMain.handle('potlyfy:home', (_, force) => backend.getHome(Boolean(force)));
+  ipcMain.handle('potlyfy:explore', (_, force) => backend.getExplore(Boolean(force)));
+  ipcMain.handle('potlyfy:playlists', (_, force) => backend.getLibraryPlaylists(Boolean(force)));
+  ipcMain.handle('potlyfy:library', (_, force) => backend.getLibrary(Boolean(force)));
+  ipcMain.handle('potlyfy:collection', (_, browseId, force) => backend.getCollection(String(browseId || ''), Boolean(force)));
+  ipcMain.handle('potlyfy:search', (_, query, filter) => backend.search(String(query || ''), filter));
+  ipcMain.handle('potlyfy:search-suggestions', (_, query) => backend.getSearchSuggestions(String(query || '')));
+  ipcMain.handle('potlyfy:stream', async (_, videoId, force, quality) => {
+    await ensureStreamProxy();
+    const isForce = Boolean(force);
+    const vid = String(videoId || '');
+    const stream = await backend.getStream(vid, isForce, quality || 'high');
+    const audioUrl = registerProxyUrl(stream.audioUrl, isForce, vid, 'audio');
+    const videoUrl = !stream.videoUrl
+      ? ''
+      : stream.videoUrl === stream.audioUrl
+        ? audioUrl
+        : registerProxyUrl(stream.videoUrl, isForce, vid, 'video');
+    return {
+      ...stream,
+      audioUrl,
+      videoUrl
+    };
+  });
+  ipcMain.handle('potlyfy:prefetch-stream', (_, videoId, quality) => {
+    if (videoId) backend.getStream(String(videoId), false, quality || 'high').catch(() => {});
+    return true;
+  });
+  ipcMain.handle('potlyfy:upnext', (_, videoId) => backend.getUpNext(String(videoId || '')));
+  ipcMain.handle('potlyfy:related', (_, videoId) => backend.getRelated(String(videoId || '')));
+  ipcMain.handle('potlyfy:lyrics', (_, videoId) => backend.getLyrics(String(videoId || '')));
+  ipcMain.handle('potlyfy:synced-lyrics', (_, meta) => backend.getSyncedLyrics(meta || null));
+  ipcMain.handle('potlyfy:rate-song', (_, videoId, like) => backend.rateSong(String(videoId || ''), Boolean(like)));
+  ipcMain.handle('potlyfy:notifications', (_, force) => backend.getNotifications(Boolean(force)));
+  ipcMain.handle('potlyfy:edit-playlist', (_, playlistId, patch) => backend.editPlaylist(String(playlistId || ''), patch || {}));
+  ipcMain.handle('potlyfy:history', (_, force) => backend.getHistory(Boolean(force)));
+  ipcMain.handle('potlyfy:clear-cache', async () => {
+    clearStreamTokens();
+    await cache.clear();
+    await backend.resetClient();
+    return true;
+  });
+
+  ipcMain.handle('potlyfy:open-login', async () => {
+    return new Promise(resolve => {
+      const loginWin = new BrowserWindow({
+        width: 520,
+        height: 680,
+        parent: mainWin || undefined,
+        modal: false,
+        title: 'Entrar no YouTube Music — Potlyfy',
+        icon: path.join(ROOT, 'assets', 'Potlyfy-Red.ico'),
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false
+        }
+      });
+
+      const checkDone = async () => {
+        const logged = await backend.isLoggedIn();
+        if (logged) {
+          clearStreamTokens();
+          await backend.resetClient();
+          await cache.clear();
+          if (!loginWin.isDestroyed()) loginWin.close();
+          resolve(true);
+        }
+      };
+
+      loginWin.webContents.on('did-navigate', (_, url) => {
+        if (url.startsWith('https://music.youtube.com')) checkDone();
+      });
+      loginWin.on('closed', async () => {
+        const logged = await backend.isLoggedIn();
+        if (logged) {
+          clearStreamTokens();
+          await backend.resetClient();
+        }
+        resolve(logged);
+      });
+
+      loginWin.loadURL('https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F');
+    });
+  });
+
+  ipcMain.handle('potlyfy:logout', async () => {
+    clearStreamTokens();
+    await session.defaultSession.clearStorageData({ storages: ['cookies'] });
+    await cache.clear();
+    await backend.resetClient();
+    return true;
+  });
+
+  ipcMain.handle('potlyfy:fetch-art', async (_, rawUrl) => {
+    try {
+      const u = new URL(String(rawUrl || ''));
+      if (u.protocol !== 'https:' || !/(^|\.)(ytimg\.com|googleusercontent\.com|ggpht\.com|youtube\.com)$/.test(u.hostname)) {
+        return null;
+      }
+      const res = await net.fetch(u.href);
+      if (!res.ok) return null;
+      const buf = Buffer.from(await res.arrayBuffer());
+      const img = nativeImage.createFromBuffer(buf).resize({ width: 64, height: 64 });
+      return img.toDataURL();
+    } catch {
+      return null;
+    }
+  });
+
+  createWindow();
+});
+
+app.on('before-quit', closeStreamProxy);
+app.on('will-quit', closeStreamProxy);
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});

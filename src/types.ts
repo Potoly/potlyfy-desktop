@@ -46,6 +46,7 @@ export interface CollectionSection {
   kind: 'tracks' | 'cards';
   tracks?: Track[];
   items?: CardItem[];
+  moreBrowseId?: string;
 }
 
 export interface CollectionData {
@@ -197,6 +198,18 @@ export interface PotlyfyAPI {
     patch: { title?: string; description?: string; addVideoIds?: string[] }
   ) => Promise<{ ok: boolean; error?: string }>;
   getHistory?: (force?: boolean) => Promise<{ loggedIn: boolean; tracks: Track[] }>;
+  checkUpdates?: () => Promise<{
+    ok: boolean;
+    currentVersion: string;
+    latestVersion: string;
+    hasUpdate: boolean;
+    url: string;
+  }>;
+  openExternal?: (url: string) => Promise<boolean>;
+  logEvent?: (level: 'info' | 'warn' | 'error', scope: string, message: string) => Promise<boolean>;
+  getDiagReport?: () => Promise<string>;
+  openLogFolder?: () => Promise<boolean>;
+  reportIssue?: (summary?: string) => Promise<boolean>;
   fetchArtDataUrl: (url: string) => Promise<string | null>;
   clearCache: () => Promise<boolean>;
 }

@@ -112,6 +112,8 @@ export function App() {
   const [expanded, setExpanded] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [miniPipDismissed, setMiniPipDismissed] = useState(false);
+  const [miniPipAspect, setMiniPipAspect] = useState<number | null>(null);
+  const [miniPipIsStaticCover, setMiniPipIsStaticCover] = useState(false);
   const [mediaView, setMediaView] = useState<'cover' | 'clip'>('cover');
   const [sideTab, setSideTab] = useState<'queue' | 'lyrics' | 'related'>('queue');
 
@@ -129,6 +131,7 @@ export function App() {
   const [editPlError, setEditPlError] = useState<string | null>(null);
   const [activeBrowseId, setActiveBrowseId] = useState<string>('');
   const [collection, setCollection] = useState<CollectionData | null>(null);
+  const [artistShowAll, setArtistShowAll] = useState(false);
   const [navHistory, setNavHistory] = useState<NavEntry[]>([]);
   const [loadingPage, setLoadingPage] = useState(false);
   const [lastLoadMs, setLastLoadMs] = useState<number | null>(null);
@@ -282,6 +285,7 @@ export function App() {
 
   const pushLog = useCallback((level: DiagnosticLog['level'], message: string) => {
     setLogs(prev => [...prev.slice(-79), { ts: Date.now(), level, message }]);
+    window.potlyfy.logEvent?.(level, 'renderer', message).catch?.(() => {});
   }, []);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -315,12 +319,15 @@ export function App() {
       currentTrack &&
       !isFallbackMuxedMode &&
       !miniPipDismissed &&
+      !miniPipIsStaticCover &&
       streamUrls?.videoUrl &&
       streamUrls.videoUrl !== streamUrls.audioUrl
   );
 
+  // Reset static-cover detection per track, but keep miniPipDismissed sticky across Next/Prev/auto-advance
   useEffect(() => {
-    setMiniPipDismissed(false);
+    setMiniPipAspect(null);
+    setMiniPipIsStaticCover(false);
   }, [currentTrack?.videoId]);
 
   useEffect(() => {
@@ -1145,8 +1152,11 @@ export function App() {
   }, []);
 
   const playTrackFromList = useCallback(
-    async (tracks: Track[], index: number, options?: { force?: boolean; preserveQueue?: boolean }) => {
+    async (tracks: Track[], index: number, options?: { force?: boolean; preserveQueue?: boolean; autoAdvance?: boolean }) => {
       if (!tracks.length || index < 0 || index >= tracks.length) return;
+      if (!options?.autoAdvance) {
+        setMiniPipDismissed(false);
+      }
       const target = tracks[index];
       const nextTracks =
         !options?.preserveQueue && playerSettings.queuePlayMode === 'single'
@@ -1412,7 +1422,7 @@ export function App() {
       if (nextIdx === queueIndex) {
         const master = getMasterMediaEl();
         if (!streamUrlsRef.current || !master) {
-          playTrackFromList(queue, nextIdx, { preserveQueue: true });
+          playTrackFromList(queue, nextIdx, { preserveQueue: true, autoAdvance: true });
           return;
         }
         master.currentTime = 0;
@@ -1444,7 +1454,7 @@ export function App() {
     if (prevIdx < 0) return;
     if (prevIdx === queueIndex) {
       if (!streamUrlsRef.current || !master) {
-        playTrackFromList(queue, prevIdx, { preserveQueue: true });
+        playTrackFromList(queue, prevIdx, { preserveQueue: true, autoAdvance: true });
         return;
       }
       master.currentTime = 0;
@@ -1480,6 +1490,11 @@ export function App() {
       if (source === 'audio' && isFallbackRef.current) return;
       if (source === 'fallback' && !isFallbackRef.current) return;
       if (source === 'video' && isFallbackRef.current) return;
+
+      const master = getMasterMediaEl();
+      const errCode = master?.error?.code ?? 'none';
+      const errMsg = master?.error?.message || '';
+      pushLog('error', `Media error source=${source} code=${errCode} videoId=${currentTrackVideoIdRef.current || ''} ${errMsg}`.trim());
 
       if (audioRef.current) audioRef.current.pause();
       if (videoRef.current) videoRef.current.pause();
@@ -1623,10 +1638,11 @@ export function App() {
     });
   }, [libraryData?.songs, collection?.id, collection?.tracks]);
 
-  // P5: Clear multi-selection when switching main view or collection
+  // P5: Clear multi-selection & artist show-all toggle when switching main view or collection
   useEffect(() => {
     setSelectedTracks({});
     setSelPlOpen(false);
+    setArtistShowAll(false);
   }, [view, activeBrowseId]);
 
   const toggleLikeCurrent = useCallback(() => {
@@ -1837,6 +1853,46 @@ export function App() {
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
+
+  // Forward uncaught renderer errors into persistent diagnostic log
+  useEffect(() => {
+    const onErr = (ev: ErrorEvent) => {
+      window.potlyfy.logEvent?.('error', 'window', `${ev.message} (${ev.filename}:${ev.lineno})`).catch?.(() => {});
+    };
+    const onRej = (ev: PromiseRejectionEvent) => {
+      const msg = ev.reason instanceof Error ? ev.reason.message : String(ev.reason || 'unhandledrejection');
+      window.potlyfy.logEvent?.('error', 'promise', msg).catch?.(() => {});
+    };
+    window.addEventListener('error', onErr);
+    window.addEventListener('unhandledrejection', onRej);
+    return () => {
+      window.removeEventListener('error', onErr);
+      window.removeEventListener('unhandledrejection', onRej);
+    };
+  }, []);
+
+  // Mouse Back button (button 3) support
+  useEffect(() => {
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button !== 3) return;
+      e.preventDefault();
+      if (document.fullscreenElement) {
+        document.exitFullscreen().catch(() => {});
+      } else if (editPlOpen) {
+        setEditPlOpen(false);
+      } else if (appearanceOpen) {
+        setAppearanceOpen(false);
+      } else if (expandedRef.current) {
+        setExpanded(false);
+      } else if (view === 'collection') {
+        handleBackFromCollection();
+      } else if (view !== 'home') {
+        navigateHome();
+      }
+    };
+    window.addEventListener('mouseup', onMouseUp);
+    return () => window.removeEventListener('mouseup', onMouseUp);
+  }, [editPlOpen, appearanceOpen, view, handleBackFromCollection, navigateHome]);
 
   // Windows MediaSession integration
   const mediaHandlersRef = useRef({
@@ -2241,6 +2297,16 @@ export function App() {
         key={key}
         className={`track-row${isPlayingRow ? ' playing' : ''}${isSelected ? ' selected' : ''}${trackMenuKey === key ? ' menu-open' : ''}${!isQueueRow ? ' selectable-row' : ''}${isQueueRow ? ' queue-draggable' : ''}${isDragging ? ' dragging' : ''}${isDragOver ? ' drag-over' : ''}`}
         draggable={isQueueRow}
+        onContextMenu={
+          isQueueRow
+            ? undefined
+            : e => {
+                e.preventDefault();
+                e.stopPropagation();
+                setTrackMenuPlOpen(false);
+                setTrackMenuKey(key);
+              }
+        }
         onDragStart={
           isQueueRow
             ? e => {
@@ -3093,8 +3159,8 @@ export function App() {
                   <img className="nav-cover" src={pl.cover || undefined} alt="" loading="lazy" />
                 )}
                 <div className="nav-text">
-                  <span className="nav-title">{pl.title}</span>
-                  {pl.subtitle && <span className="nav-sub">{pl.subtitle}</span>}
+                  <span className="nav-title">{pl.isLiked ? tr.likedSongs : pl.title}</span>
+                  {pl.subtitle && <span className="nav-sub">{pl.isLiked ? tr.autoPlaylist : pl.subtitle}</span>}
                 </div>
               </button>
             ))}
@@ -3274,7 +3340,7 @@ export function App() {
                     {queue.length > 0 && (
                       <div className="queue-header-bar">
                         <span className="queue-count-label">
-                          {queue.length} {queue.length === 1 ? 'faixa na fila' : 'faixas na fila'}
+                          {tr.tracksInQueue(queue.length)}
                         </span>
                         <button type="button" className="pill-btn compact" onClick={handleClearQueue}>
                           <Trash2 size={13} />
@@ -3375,8 +3441,8 @@ export function App() {
                         {
                           id: pl.id,
                           type: 'playlist',
-                          title: pl.title,
-                          subtitle: pl.subtitle || 'Playlist',
+                          title: pl.isLiked ? tr.likedSongs : pl.title,
+                          subtitle: pl.isLiked ? tr.autoPlaylist : (pl.subtitle || 'Playlist'),
                           cover: pl.cover,
                           browseId: pl.browseId
                         },
@@ -3521,7 +3587,7 @@ export function App() {
                     {collection.subtitle && <div className="collection-sub">{collection.subtitle}</div>}
                     {collection.description && <p className="collection-desc">{collection.description}</p>}
                     {collection.tracks.length > 0 && (
-                      <div className="collection-sub">{collection.tracks.length} faixas</div>
+                      <div className="collection-sub">{tr.tracksCount(collection.tracks.length)}</div>
                     )}
                     <div className="collection-btns">
                       {collection.tracks.length > 0 && (
@@ -3534,7 +3600,7 @@ export function App() {
                               playTrackFromList(collection.tracks, 0);
                             }}
                           >
-                            <Play size={15} fill="currentColor" color="currentColor" /> Tocar
+                            <Play size={15} fill="currentColor" color="currentColor" /> {tr.playAll}
                           </button>
                           <button
                             type="button"
@@ -3545,7 +3611,7 @@ export function App() {
                               playTrackFromList(collection.tracks, rnd);
                             }}
                           >
-                            <Shuffle size={15} /> Aleatório
+                            <Shuffle size={15} /> {tr.shuffleShort}
                           </button>
                         </>
                       )}
@@ -3572,11 +3638,35 @@ export function App() {
                     {collection.sections && collection.sections.length > 0 ? (
                       collection.sections.map((sec, sIdx) => (
                         <section className="shelf" key={`${sec.title}-${sIdx}`}>
-                          <h2>{sec.title}</h2>
+                          <div className="shelf-header-row">
+                            <h2>{sec.title}</h2>
+                            {sec.kind === 'tracks' && collection.type === 'artist' && collection.tracks.length > (sec.tracks?.length || 0) ? (
+                              <button
+                                type="button"
+                                className="pill-btn compact"
+                                onClick={() => setArtistShowAll(v => !v)}
+                              >
+                                {artistShowAll
+                                  ? (playerSettings.language === 'pt' ? 'Mostrar menos' : 'Show less')
+                                  : `${tr.showAll} (${collection.tracks.length})`}
+                              </button>
+                            ) : sec.moreBrowseId ? (
+                              <button
+                                type="button"
+                                className="pill-btn compact"
+                                onClick={() => openCollection(sec.moreBrowseId!)}
+                              >
+                                {tr.showAll}
+                              </button>
+                            ) : null}
+                          </div>
                           {sec.kind === 'tracks' && sec.tracks && sec.tracks.length > 0 ? (
                             <div className="track-list flat">
-                              {sec.tracks.map((t, i) =>
-                                renderTrackRow(t, i, sec.tracks!, { keyPrefix: `sec-${sIdx}-` })
+                              {(collection.type === 'artist' && artistShowAll && sIdx === 0
+                                ? collection.tracks
+                                : sec.tracks
+                              ).map((t, i, arr) =>
+                                renderTrackRow(t, i, arr, { keyPrefix: `sec-${sIdx}-` })
                               )}
                             </div>
                           ) : sec.items && sec.items.length > 0 ? (
@@ -3687,22 +3777,22 @@ export function App() {
 
               {searchData && !searchIsEmpty && (
                 <>
-                  {searchData.songs.length > 0 && (
+                  {searchData.artists.length > 0 && (
                     <section className="shelf">
-                      <h2>Músicas</h2>
-                      <div className="track-list flat">
-                        {searchData.songs.map((t, i) =>
-                          renderTrackRow(t, i, searchData.songs, { keyPrefix: `s-song-${i}-` })
-                        )}
+                      <h2>{playerSettings.language === 'pt' ? 'Artistas' : 'Artists'}</h2>
+                      <div className="card-row">
+                        {searchData.artists.map(item => renderCard(item, 's-art-'))}
                       </div>
                     </section>
                   )}
 
-                  {searchData.artists.length > 0 && (
+                  {searchData.songs.length > 0 && (
                     <section className="shelf">
-                      <h2>Artistas</h2>
-                      <div className="card-row">
-                        {searchData.artists.map(item => renderCard(item, 's-art-'))}
+                      <h2>{playerSettings.language === 'pt' ? 'Músicas' : 'Songs'}</h2>
+                      <div className="track-list flat">
+                        {searchData.songs.map((t, i) =>
+                          renderTrackRow(t, i, searchData.songs, { keyPrefix: `s-song-${i}-` })
+                        )}
                       </div>
                     </section>
                   )}
@@ -3792,7 +3882,7 @@ export function App() {
             </button>
             {addPlMenuOpen && currentTrack && (
               <div className="addpl-popover" role="region" aria-label="Adicionar música a uma playlist">
-                <div className="addpl-header">Adicionar à playlist</div>
+                <div className="addpl-header">{tr.addToPlaylist}</div>
                 {!loggedIn ? (
                   <div className="addpl-empty">Entre com sua conta Google para salvar em playlists.</div>
                 ) : playlists.filter(p => !p.isLiked && p.id !== 'LM').length === 0 ? (
@@ -4093,29 +4183,29 @@ export function App() {
       {selectedList.length > 0 && !expanded && (
         <div className="selection-bar" role="region" aria-label="Ações em lote para faixas selecionadas">
           <span className="selection-count">
-            {selectedList.length} {selectedList.length === 1 ? 'faixa selecionada' : 'faixas selecionadas'}
+            {tr.selectedCount(selectedList.length)}
           </span>
           <button
             type="button"
             className="pill-btn compact"
             onClick={() => {
               [...selectedList].reverse().forEach(t => enqueueTrack(t, 'next'));
-              showToast(`${selectedList.length} faixa(s) adicionada(s) a seguir.`);
+              showToast(`${selectedList.length} ${playerSettings.language === 'pt' ? 'faixa(s) adicionada(s) a seguir.' : 'track(s) added next.'}`);
               clearSelection();
             }}
           >
-            <ListStart size={13} /> Tocar a seguir
+            <ListStart size={13} /> {tr.playNext}
           </button>
           <button
             type="button"
             className="pill-btn compact"
             onClick={() => {
               selectedList.forEach(t => enqueueTrack(t, 'end'));
-              showToast(`${selectedList.length} faixa(s) adicionada(s) à fila.`);
+              showToast(`${selectedList.length} ${playerSettings.language === 'pt' ? 'faixa(s) adicionada(s) à fila.' : 'track(s) added to queue.'}`);
               clearSelection();
             }}
           >
-            <ListEnd size={13} /> Adicionar à fila
+            <ListEnd size={13} /> {tr.addToQueue}
           </button>
           {loggedIn && (
             <div className="selection-pl-wrap">
@@ -4124,7 +4214,7 @@ export function App() {
                 className="pill-btn compact primary"
                 onClick={() => setSelPlOpen(v => !v)}
               >
-                <ListPlus size={13} /> Adicionar à playlist
+                <ListPlus size={13} /> {tr.addToPlaylist}
               </button>
               {selPlOpen && (
                 <div className="addpl-popover selection-pl-popover" role="region" aria-label="Escolher playlist">
@@ -4174,7 +4264,8 @@ export function App() {
       {/* Floating Corner Mini-Video PiP when minimized */}
       {showMiniPipVideo && streamUrls?.videoUrl && (
         <div
-          className="mini-pip-video"
+          className={`mini-pip-video${miniPipAspect === null ? ' probing' : ''}`}
+          style={miniPipAspect ? { aspectRatio: `${miniPipAspect}` } : undefined}
           title="1 clique: pausar/reproduzir · 2 cliques: abrir em tela cheia"
           onClick={() => {
             if (miniPipClickTimerRef.current) {
@@ -4207,6 +4298,15 @@ export function App() {
             onLoadedMetadata={() => {
               const v = miniPipVideoRef.current;
               const a = audioRef.current;
+              if (v && v.videoWidth > 0 && v.videoHeight > 0) {
+                const ratio = v.videoWidth / v.videoHeight;
+                // Static YouTube Music Art Tracks are square (1:1) — hide PiP if not a real widescreen clip
+                if (ratio <= 1.15) {
+                  setMiniPipIsStaticCover(true);
+                  return;
+                }
+                setMiniPipAspect(ratio);
+              }
               if (v && a && a.readyState >= 1) {
                 try { v.currentTime = a.currentTime; } catch {}
               }

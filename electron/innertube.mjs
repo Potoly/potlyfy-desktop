@@ -155,16 +155,36 @@ function normalizeTrack(item, fallbackCover = '', fallbackAlbum = '', fallbackAl
   const title = textOf(item?.title) || item?.name || 'Sem título';
   const artistLinks = extractArtistLinks(item);
   let artists = artistLinks.map(a => a.name).join(', ');
-  if (!artists && Array.isArray(item?.flex_columns) && item.flex_columns[1]) {
-    artists = textOf(item.flex_columns[1]?.title);
-  } else if (!artists && item?.subtitle) {
-    artists = textOf(item.subtitle);
+  const rawFlexSub = Array.isArray(item?.flex_columns) && item.flex_columns[1] ? textOf(item.flex_columns[1]?.title) : '';
+  const rawSub = item?.subtitle ? textOf(item.subtitle) : '';
+  const metaCandidate = rawFlexSub || rawSub || '';
+
+  if (!artists && metaCandidate) {
+    const cleanedParts = metaCandidate
+      .split(/•|·/)
+      .map(s => s.trim())
+      .filter(s => s && !/^(m[úu]sica|music|song|v[íi]deo|video|clipe|epis[óo]dio|episode|single|ep|[áa]lbum|album|playlist)$/i.test(s) && !/^\d{1,2}:\d{2}(:\d{2})?$/.test(s));
+    artists = cleanedParts.join(' · ');
   }
 
   const { album, albumBrowseId } = extractAlbumInfo(item, fallbackAlbum);
   const resolvedAlbumBrowseId = albumBrowseId || (isAlbumBrowseId(fallbackAlbumBrowseId) ? fallbackAlbumBrowseId : '');
-  const duration = item?.duration?.text || (typeof item?.duration === 'string' ? item.duration : '') || '';
-  const durationSec = Number(item?.duration?.seconds || 0);
+  let duration = item?.duration?.text || (typeof item?.duration === 'string' ? item.duration : '') || '';
+  if (!duration && Array.isArray(item?.fixed_columns) && item.fixed_columns[0]) {
+    const fcText = textOf(item.fixed_columns[0]?.title).trim();
+    if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(fcText)) duration = fcText;
+  }
+  if (!duration && metaCandidate) {
+    const dm = /\b(\d{1,2}:\d{2}(?::\d{2})?)\b/.exec(metaCandidate);
+    if (dm) duration = dm[1];
+  }
+  let durationSec = Number(item?.duration?.seconds || 0);
+  if (!durationSec && duration) {
+    const parts = duration.split(':').map(Number);
+    if (parts.every(n => Number.isFinite(n))) {
+      durationSec = parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : parts[0] * 60 + parts[1];
+    }
+  }
   const thumbs = item?.thumbnail?.contents || item?.thumbnails || item?.thumbnail || [];
   const cover = pickBestThumb(thumbs) || fallbackCover || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
@@ -1014,7 +1034,7 @@ export class PotlyfyBackend {
   }
 
   async getCollection(browseId, force = false) {
-    const key = `col:v2:${browseId}`;
+    const key = `col:v4:${browseId}`;
     const fetcher = async () => {
       const yt = await this.getClient();
       const isArtist = isArtistBrowseId(browseId);
@@ -1024,15 +1044,24 @@ export class PotlyfyBackend {
         const artist = await yt.music.getArtist(browseId);
         const cover = pickBestThumb(artist?.header?.thumbnail?.contents || artist?.header?.thumbnails);
         const title = textOf(artist?.header?.title) || 'Artista';
-        const subtitle =
+        const subCount =
           textOf(artist?.header?.subscription_button?.subscribe_button_renderer?.long_subscriber_count_text) ||
           textOf(artist?.header?.subtitle) ||
-          'Artista';
+          '';
+        const monthlyListeners =
+          textOf(artist?.header?.monthly_listener_count) ||
+          textOf(artist?.header?.monthly_listeners) ||
+          '';
+        const subtitleParts = [];
+        if (monthlyListeners) subtitleParts.push(monthlyListeners);
+        if (subCount && subCount !== monthlyListeners) subtitleParts.push(subCount);
+        const subtitle = subtitleParts.join(' · ') || 'Artista';
         const descNode = artist?.page?.contents_memo?.get?.('MusicDescriptionShelf')?.[0];
         const description = textOf(descNode?.description) || textOf(artist?.header?.description) || '';
 
         const tracks = [];
         const sections = [];
+        let allSongsBrowseId = '';
         for (const sec of (artist?.sections || [])) {
           const secTitle = textOf(sec?.header?.title) || textOf(sec?.title) || 'Seção';
           const rawItems = sec?.contents || [];
@@ -1040,9 +1069,21 @@ export class PotlyfyBackend {
 
           if (sec?.type === 'MusicShelf') {
             const secTracks = rawItems.map(it => normalizeTrack(it, cover)).filter(Boolean);
+            const moreBrowseId =
+              sec?.more_content?.endpoint?.payload?.browseId ||
+              sec?.bottom_endpoint?.payload?.browseId ||
+              sec?.endpoint?.payload?.browseId ||
+              sec?.header?.more_content_button?.endpoint?.payload?.browseId ||
+              '';
+            if (moreBrowseId && !allSongsBrowseId) allSongsBrowseId = moreBrowseId;
             if (secTracks.length) {
               tracks.push(...secTracks);
-              sections.push({ title: secTitle, kind: 'tracks', tracks: secTracks });
+              sections.push({
+                title: secTitle,
+                kind: 'tracks',
+                tracks: secTracks,
+                ...(moreBrowseId ? { moreBrowseId } : {})
+              });
             }
           } else {
             const cards = rawItems.map(normalizeCard).filter(Boolean);
@@ -1051,6 +1092,40 @@ export class PotlyfyBackend {
             }
           }
         }
+
+        // Load full artist catalog into collection.tracks so Play/Shuffle & track count reflect ALL songs (not just Top 5)
+        let fullTracks = tracks;
+        if (allSongsBrowseId) {
+          try {
+            let pl = await yt.music.getPlaylist(allSongsBrowseId.replace(/^VL/, ''));
+            const collected = [];
+            const seen = new Set();
+            const pushPl = (rawItems) => {
+              for (const it of (rawItems || [])) {
+                const t = normalizeTrack(it, cover);
+                if (!t || seen.has(t.videoId)) continue;
+                seen.add(t.videoId);
+                collected.push(t);
+              }
+            };
+            pushPl(pl?.items || pl?.contents || []);
+            let pages = 0;
+            while (pl?.has_continuation && typeof pl.getContinuation === 'function' && pages < 5 && collected.length < 500) {
+              pages += 1;
+              try {
+                const next = await pl.getContinuation();
+                const before = collected.length;
+                pushPl(next?.items || next?.contents || []);
+                pl = next;
+                if (collected.length === before) break;
+              } catch {
+                break;
+              }
+            }
+            if (collected.length > tracks.length) fullTracks = collected;
+          } catch {}
+        }
+
         return {
           id: browseId,
           type: 'artist',
@@ -1058,7 +1133,7 @@ export class PotlyfyBackend {
           subtitle,
           ...(description ? { description } : {}),
           cover,
-          tracks,
+          tracks: fullTracks,
           sections
         };
       }
@@ -1122,7 +1197,7 @@ export class PotlyfyBackend {
     const normalizedFilter = validFilters.has(filter) ? filter : 'all';
     if (!q) return { data: { songs: [], albums: [], playlists: [], artists: [] }, fromCache: false };
 
-    const key = `search:${normalizedFilter}:${q.toLowerCase()}`;
+    const key = `search:v2:${normalizedFilter}:${q.toLowerCase()}`;
     return this._cached(key, 5 * 60_000, async () => {
       const yt = await this.getClient();
       const res = await yt.music.search(q, normalizedFilter !== 'all' ? { type: normalizedFilter } : undefined);
@@ -1207,6 +1282,20 @@ export class PotlyfyBackend {
         for (const item of (shelf?.contents || [])) {
           handleItem(item);
         }
+      }
+
+      if (normalizedFilter === 'all' && artists.length === 0) {
+        try {
+          const artRes = await yt.music.search(q, { type: 'artist' });
+          for (const shelf of (artRes?.contents || [])) {
+            for (const item of (shelf?.contents || [])) {
+              const c = normalizeCard(item);
+              if (c && (c.type === 'artist' || isArtistBrowseId(c.browseId))) {
+                pushCard({ ...c, type: 'artist' });
+              }
+            }
+          }
+        } catch {}
       }
 
       return {
@@ -1450,6 +1539,8 @@ export class PotlyfyBackend {
         playlistId,
         actions
       });
+      await this.cache.delete?.(`col:v3:VL${playlistId}`);
+      await this.cache.delete?.(`col:v3:${playlistId}`);
       await this.cache.delete?.(`col:v2:VL${playlistId}`);
       await this.cache.delete?.(`col:v2:${playlistId}`);
       await this.cache.delete?.(`collection:VL${playlistId}`);

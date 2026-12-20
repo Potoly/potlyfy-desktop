@@ -153,6 +153,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [dupMessage, setDupMessage] = useState<string>('');
+  const [updateStatus, setUpdateStatus] = useState<string>('');
+  const [updateUrl, setUpdateUrl] = useState<string>('');
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
@@ -367,7 +370,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <label className="modal-row">
-                  <span>Iluminação ambiente</span>
+                  <span>{s.ambientLight}</span>
                   <span>{appearance.light}</span>
                   <input
                     type="range"
@@ -380,7 +383,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
 
                 <label className="modal-row">
-                  <span>Desfoque Liquid Glass</span>
+                  <span>{s.glassBlur}</span>
                   <span>{appearance.blur}px</span>
                   <input
                     type="range"
@@ -393,7 +396,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
 
                 <label className="modal-row">
-                  <span>Opacidade do player</span>
+                  <span>{s.playerOpacity}</span>
                   <span>{Math.round(appearance.opacity * 100)}%</span>
                   <input
                     type="range"
@@ -406,7 +409,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
 
                 <label className="modal-row">
-                  <span>Altura do mini-player</span>
+                  <span>{s.miniHeight}</span>
                   <span>{miniHeight}px</span>
                   <input
                     type="range"
@@ -419,7 +422,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
 
                 <label className="modal-row">
-                  <span>Arredondamento</span>
+                  <span>{s.miniRadius}</span>
                   <span>{miniRadius}px</span>
                   <input
                     type="range"
@@ -432,7 +435,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
 
                 <label className="modal-row">
-                  <span>Margem inferior</span>
+                  <span>{s.miniMargin}</span>
                   <span>{miniMargin}px</span>
                   <input
                     type="range"
@@ -445,7 +448,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
 
                 <label className="modal-row">
-                  <span>Borda e brilho do vidro</span>
+                  <span>{s.glassBorderGlow}</span>
                   <span>{glassBorder}% / {glassGlow}%</span>
                   <input
                     type="range"
@@ -464,7 +467,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
 
                 <label className="modal-row">
-                  <span>Altura do Liquid Wave</span>
+                  <span>{s.waveHeight}</span>
                   <span>{appearance.wave}%</span>
                   <input
                     type="range"
@@ -477,7 +480,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
 
                 <label className="modal-row">
-                  <span>Taxa de quadros da onda</span>
+                  <span>{s.waveFps}</span>
                   <span>{appearance.fps} fps</span>
                   <input
                     type="range"
@@ -496,7 +499,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onClick={() => onChangeAppearance(DEFAULT_APPEARANCE)}
                   >
                     <RotateCcw size={14} />
-                    <span>Restaurar aparência padrão</span>
+                    <span>{s.resetAppearance}</span>
                   </button>
                 </div>
               </div>
@@ -729,29 +732,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   )}
                   <div className="account-card-info">
-                    <strong>{account.loggedIn ? account.name || 'Conta Google' : 'Não conectado'}</strong>
+                    <strong>{account.loggedIn ? account.name || 'Google Account' : s.notConnected}</strong>
                     <span>
                       {account.loggedIn
-                        ? account.email || account.handle || 'Conectado ao YouTube Music'
-                        : 'Entre para sincronizar playlists, curtidas e biblioteca.'}
+                        ? account.email || account.handle || s.connectedToYtm
+                        : s.connectDesc}
                     </span>
                   </div>
                   {account.loggedIn ? (
                     <button type="button" className="pill-btn" onClick={onLogout}>
                       <LogOut size={14} />
-                      <span>Desconectar</span>
+                      <span>{s.signOut}</span>
                     </button>
                   ) : (
                     <button type="button" className="pill-btn primary" onClick={onLogin}>
                       <LogIn size={14} />
-                      <span>Entrar</span>
+                      <span>{s.signIn}</span>
                     </button>
                   )}
                 </div>
 
-                <h3>Biblioteca e Fila</h3>
+                <h3>{s.libraryHeading}</h3>
                 <p className="settings-muted">
-                  O Potlyfy Native usa apenas cache temporário em memória/disco para agilizar a reprodução — nenhum arquivo de música é baixado permanentemente.
+                  {s.cacheOnlyNote}
                 </p>
 
                 <div className="settings-inline-actions">
@@ -762,15 +765,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       const removed = onRemoveQueueDuplicates();
                       setDupMessage(
                         removed > 0
-                          ? `${removed} ${removed === 1 ? 'duplicata removida' : 'duplicatas removidas'} da fila.`
-                          : 'Nenhuma duplicata encontrada na fila atual.'
+                          ? (settings.language === 'pt'
+                              ? `${removed} ${removed === 1 ? 'duplicata removida' : 'duplicatas removidas'} da fila.`
+                              : `${removed} ${removed === 1 ? 'duplicate removed' : 'duplicates removed'} from queue.`)
+                          : (settings.language === 'pt'
+                              ? 'Nenhuma duplicata encontrada na fila atual.'
+                              : 'No duplicates found in current queue.')
                       );
                     }}
                   >
-                    Verificar duplicatas ({queueDuplicateCount})
+                    {s.checkDuplicates(queueDuplicateCount)}
                   </button>
                   <button type="button" className="pill-btn" onClick={onRefreshLibrary}>
-                    Re-sincronizar biblioteca
+                    {s.resyncLibrary}
                   </button>
                 </div>
                 {dupMessage && <p className="settings-feedback">{dupMessage}</p>}
@@ -781,10 +788,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="settings-section">
                 <h3>
                   <Bell size={15} style={{ verticalAlign: 'middle', marginRight: 6 }} />
-                  Notificações
+                  {s.notificationsHeading}
                 </h3>
                 <label className="modal-row">
-                  <span>Avisar quando uma nova faixa começar</span>
+                  <span>{s.notifyOnTrackChange}</span>
                   <input
                     type="checkbox"
                     checked={settings.notifications}
@@ -794,7 +801,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </label>
 
-                <h3>Atalhos de teclado</h3>
+                <h3>{s.shortcutsHeading}</h3>
                 <div className="shortcuts-list">
                   {SHORTCUTS.map(s => (
                     <div key={s.keys} className="shortcut-row">
@@ -821,27 +828,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
                 <div className="diag-grid">
                   <div className="diag-card">
-                    <span>Versão</span>
-                    <strong>Potlyfy Native 1.0</strong>
+                    <span>{s.version}</span>
+                    <strong>Potlyfy Native 2.0.1</strong>
                   </div>
                   <div className="diag-card">
-                    <span>Última resposta</span>
+                    <span>{s.lastResponse}</span>
                     <strong>{lastLoadMs !== null ? `${lastLoadMs} ms` : '—'}</strong>
                   </div>
                   <div className="diag-card">
-                    <span>Faixas na fila</span>
+                    <span>{s.tracksInQueueStat}</span>
                     <strong>{queue.length}</strong>
                   </div>
                   <div className="diag-card">
-                    <span>Histórico</span>
+                    <span>{s.historyStat}</span>
                     <strong>{history.length}</strong>
                   </div>
                 </div>
 
-                <h3>Logs recentes</h3>
+                <h3>{s.recentLogs}</h3>
                 <div className="diag-logs">
                   {logs.length === 0 ? (
-                    <div className="settings-muted">Nenhum evento registrado ainda.</div>
+                    <div className="settings-muted">{s.noLogs}</div>
                   ) : (
                     logs.slice(-20).reverse().map((l, idx) => (
                       <div key={`${l.ts}-${idx}`} className={`diag-log-line ${l.level}`}>
@@ -859,10 +866,90 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 <div className="settings-inline-actions">
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    disabled={checkingUpdate}
+                    onClick={async () => {
+                      setCheckingUpdate(true);
+                      setUpdateStatus('');
+                      setUpdateUrl('');
+                      try {
+                        const res = await window.potlyfy.checkUpdates?.();
+                        if (!res?.ok) {
+                          setUpdateStatus(
+                            settings.language === 'pt'
+                              ? 'Não foi possível verificar atualizações agora.'
+                              : 'Could not check for updates right now.'
+                          );
+                        } else if (res.hasUpdate) {
+                          setUpdateStatus(
+                            settings.language === 'pt'
+                              ? `Nova versão disponível: v${res.latestVersion} (atual: v${res.currentVersion})`
+                              : `New version available: v${res.latestVersion} (current: v${res.currentVersion})`
+                          );
+                          setUpdateUrl(res.url);
+                        } else {
+                          setUpdateStatus(
+                            settings.language === 'pt'
+                              ? `Você já está na versão mais recente (v${res.currentVersion}).`
+                              : `You are on the latest version (v${res.currentVersion}).`
+                          );
+                        }
+                      } finally {
+                        setCheckingUpdate(false);
+                      }
+                    }}
+                  >
+                    {checkingUpdate
+                      ? (settings.language === 'pt' ? 'Verificando...' : 'Checking...')
+                      : (settings.language === 'pt' ? 'Verificar atualizações' : 'Check for updates')}
+                  </button>
+                  {updateUrl && (
+                    <button
+                      type="button"
+                      className="pill-btn primary"
+                      onClick={() => window.potlyfy.openExternal?.(updateUrl)}
+                    >
+                      {settings.language === 'pt' ? 'Baixar atualização' : 'Download update'}
+                    </button>
+                  )}
                   <button type="button" className="pill-btn" onClick={onClearCache}>
-                    Limpar Cache
+                    {s.clearCache}
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={async () => {
+                      const report = await window.potlyfy.getDiagReport?.();
+                      if (report && navigator.clipboard?.writeText) {
+                        await navigator.clipboard.writeText(report).catch(() => {});
+                        setUpdateStatus(
+                          settings.language === 'pt'
+                            ? 'Log copiado para a área de transferência!'
+                            : 'Diagnostic log copied to clipboard!'
+                        );
+                      }
+                    }}
+                  >
+                    {settings.language === 'pt' ? 'Copiar log' : 'Copy log'}
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => window.potlyfy.openLogFolder?.()}
+                  >
+                    {settings.language === 'pt' ? 'Abrir pasta do log' : 'Open log folder'}
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn primary"
+                    onClick={() => window.potlyfy.reportIssue?.('Playback or app error')}
+                  >
+                    {settings.language === 'pt' ? 'Enviar erro (GitHub)' : 'Report error (GitHub)'}
                   </button>
                 </div>
+                {updateStatus && <p className="settings-feedback">{updateStatus}</p>}
               </div>
             )}
           </div>

@@ -46,6 +46,7 @@ const EN = {
   play: 'Play',
   pause: 'Pause',
   shuffle: 'Shuffle',
+  shuffleShort: 'Shuffle',
   prev: 'Previous',
   next: 'Next',
   repeat: 'Repeat',
@@ -57,6 +58,7 @@ const EN = {
   fullscreen: 'Fullscreen',
   exitFullscreen: 'Exit fullscreen',
   playAll: 'Play',
+  showAll: 'Show all',
   tracksCount: (n: number) => `${n} tracks`,
 
   // Track menu
@@ -224,6 +226,7 @@ const PT: typeof EN = {
   play: 'Reproduzir',
   pause: 'Pausar',
   shuffle: 'Modo Aleatório',
+  shuffleShort: 'Aleatório',
   prev: 'Anterior',
   next: 'Próxima',
   repeat: 'Repetir',
@@ -235,6 +238,7 @@ const PT: typeof EN = {
   fullscreen: 'Tela cheia',
   exitFullscreen: 'Sair da tela cheia',
   playAll: 'Tocar',
+  showAll: 'Ver todas',
   tracksCount: (n: number) => `${n} faixas`,
 
   moreOptions: 'Mais opções',

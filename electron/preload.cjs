@@ -22,6 +22,12 @@ contextBridge.exposeInMainWorld('potlyfy', {
   getNotifications: (force = false) => ipcRenderer.invoke('potlyfy:notifications', force),
   editPlaylist: (playlistId, patch) => ipcRenderer.invoke('potlyfy:edit-playlist', playlistId, patch),
   getHistory: (force = false) => ipcRenderer.invoke('potlyfy:history', force),
+  checkUpdates: () => ipcRenderer.invoke('potlyfy:check-updates'),
+  openExternal: (url) => ipcRenderer.invoke('potlyfy:open-external', url),
+  logEvent: (level, scope, message) => ipcRenderer.invoke('potlyfy:log-event', level, scope, message),
+  getDiagReport: () => ipcRenderer.invoke('potlyfy:get-diag-report'),
+  openLogFolder: () => ipcRenderer.invoke('potlyfy:open-log-folder'),
+  reportIssue: (summary) => ipcRenderer.invoke('potlyfy:report-issue', summary),
   fetchArtDataUrl: (url) => ipcRenderer.invoke('potlyfy:fetch-art', url),
   clearCache: () => ipcRenderer.invoke('potlyfy:clear-cache')
 });

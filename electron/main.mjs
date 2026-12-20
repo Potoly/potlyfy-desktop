@@ -1,6 +1,8 @@
-import { app, BrowserWindow, ipcMain, nativeImage, net, session } from 'electron';
+import { app, BrowserWindow, ipcMain, nativeImage, net, session, shell } from 'electron';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DiskRamCache } from './cache.mjs';
@@ -12,6 +14,42 @@ const ROOT = path.resolve(__dirname, '..');
 const CHUNK_BYTES = 524288; // 512 KB bounded upstream range chunks
 const STREAM_TOKEN_TTL_MS = 30 * 60_000;
 const MAX_STREAM_TOKENS = 200;
+const MAX_LOG_LINES = 200;
+
+const diagRing = [];
+let diagLogFile = '';
+
+function sanitizeLogText(raw) {
+  return String(raw || '')
+    .replace(/SAPISID=[^;\s]+/gi, 'SAPISID=[redacted]')
+    .replace(/__Secure-[^=;\s]+=[^;\s]+/gi, '[cookie-redacted]')
+    .replace(/Authorization:\s*[^\r\n]+/gi, 'Authorization: [redacted]')
+    .replace(/pot=[^&\s]+/gi, 'pot=[redacted]')
+    .slice(0, 600);
+}
+
+function recordDiag(level, scope, message) {
+  const line = `[${new Date().toISOString()}] [${String(level || 'info').toUpperCase()}] [${scope || 'main'}] ${sanitizeLogText(message)}`;
+  diagRing.push(line);
+  if (diagRing.length > MAX_LOG_LINES) diagRing.splice(0, diagRing.length - MAX_LOG_LINES);
+  if (diagLogFile) {
+    try {
+      fs.appendFileSync(diagLogFile, line + '\n', 'utf8');
+    } catch {}
+  }
+}
+
+function buildDiagReportText() {
+  const header = [
+    `Potlyfy Native Diagnostic Report`,
+    `Version: ${app.getVersion?.() || '2.0.0'}`,
+    `Platform: ${process.platform} ${process.arch} (${os.release()})`,
+    `Electron: ${process.versions.electron} | Node: ${process.versions.node} | Chrome: ${process.versions.chrome}`,
+    `Time: ${new Date().toISOString()}`,
+    `---`
+  ].join('\n');
+  return `${header}\n${diagRing.slice(-150).join('\n') || '(no events recorded)'}`;
+}
 
 app.setAppUserModelId('com.potlyfy.native');
 
@@ -254,6 +292,7 @@ async function handleStreamProxyRequest(req, res) {
 
       const chunk = await fetchUpstreamChunk(entry, parsed.start, parsed.chunkEnd, ac.signal);
       if (!chunk.ok) {
+        recordDiag('warn', 'proxy', `Upstream failed status=${chunk.status} client=${entry.client} videoId=${entry.videoId} range=${parsed.start}-${parsed.chunkEnd}`);
         if (chunk.status === 403 || chunk.status === 410) {
           streamTokens.delete(token);
           if (urlToToken.get(entry.url) === token) urlToToken.delete(entry.url);
@@ -458,6 +497,13 @@ function createWindow() {
 }
 
 app.whenReady().then(async () => {
+  diagLogFile = path.join(app.getPath('userData'), 'potlyfy-errors.log');
+  try {
+    if (fs.existsSync(diagLogFile) && fs.statSync(diagLogFile).size > 512 * 1024) {
+      fs.writeFileSync(diagLogFile, '', 'utf8');
+    }
+  } catch {}
+  recordDiag('info', 'app', `Started Potlyfy Native v${app.getVersion?.() || '2.0.0'} on ${process.platform} ${process.arch}`);
   cache = new DiskRamCache(path.join(app.getPath('userData'), 'cache'));
   backend = new PotlyfyBackend(cache, getMusicCookieString);
   await ensureStreamProxy().catch(() => {});
@@ -500,6 +546,65 @@ app.whenReady().then(async () => {
   ipcMain.handle('potlyfy:notifications', (_, force) => backend.getNotifications(Boolean(force)));
   ipcMain.handle('potlyfy:edit-playlist', (_, playlistId, patch) => backend.editPlaylist(String(playlistId || ''), patch || {}));
   ipcMain.handle('potlyfy:history', (_, force) => backend.getHistory(Boolean(force)));
+  ipcMain.handle('potlyfy:check-updates', async () => {
+    const currentVersion = app.getVersion?.() || '2.0.0';
+    try {
+      const res = await fetch('https://api.github.com/repos/Potoly/potlyfy-desktop/releases/latest', {
+        headers: { 'User-Agent': 'PotlyfyNative/' + currentVersion }
+      });
+      if (!res.ok) return { ok: false, currentVersion, latestVersion: currentVersion, hasUpdate: false, url: '' };
+      const json = await res.json();
+      const latestTag = String(json?.tag_name || '').replace(/^v/i, '');
+      const parseVer = (v) => String(v || '0.0.0').split('.').map(n => Number(n) || 0);
+      const cur = parseVer(currentVersion);
+      const lat = parseVer(latestTag);
+      const hasUpdate =
+        lat[0] > cur[0] ||
+        (lat[0] === cur[0] && lat[1] > cur[1]) ||
+        (lat[0] === cur[0] && lat[1] === cur[1] && lat[2] > cur[2]);
+      return {
+        ok: true,
+        currentVersion,
+        latestVersion: latestTag || currentVersion,
+        hasUpdate,
+        url: String(json?.html_url || 'https://github.com/Potoly/potlyfy-desktop/releases/latest')
+      };
+    } catch {
+      return { ok: false, currentVersion, latestVersion: currentVersion, hasUpdate: false, url: '' };
+    }
+  });
+  ipcMain.handle('potlyfy:open-external', (_, rawUrl) => {
+    try {
+      const u = new URL(String(rawUrl || ''));
+      if (u.protocol === 'https:' && u.hostname === 'github.com') {
+        shell.openExternal(u.href);
+        return true;
+      }
+    } catch {}
+    return false;
+  });
+  ipcMain.handle('potlyfy:log-event', (_, level, scope, message) => {
+    recordDiag(String(level || 'info'), String(scope || 'renderer'), String(message || ''));
+    return true;
+  });
+  ipcMain.handle('potlyfy:get-diag-report', () => buildDiagReportText());
+  ipcMain.handle('potlyfy:open-log-folder', () => {
+    if (diagLogFile) {
+      try {
+        if (!fs.existsSync(diagLogFile)) fs.writeFileSync(diagLogFile, buildDiagReportText() + '\n', 'utf8');
+        shell.showItemInFolder(diagLogFile);
+        return true;
+      } catch {}
+    }
+    return false;
+  });
+  ipcMain.handle('potlyfy:report-issue', (_, summary) => {
+    const title = encodeURIComponent(`[Bug] ${String(summary || 'Playback / app error').slice(0, 80)}`);
+    const bodyText = `Describe what happened:\n\n\`\`\`\n${buildDiagReportText().slice(-3200)}\n\`\`\``;
+    const url = `https://github.com/Potoly/potlyfy-desktop/issues/new?title=${title}&body=${encodeURIComponent(bodyText)}`;
+    shell.openExternal(url);
+    return true;
+  });
   ipcMain.handle('potlyfy:clear-cache', async () => {
     clearStreamTokens();
     await cache.clear();

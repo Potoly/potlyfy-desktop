@@ -299,6 +299,7 @@ export function App() {
   const searchBoxRef = useRef<HTMLFormElement | null>(null);
 
   const trackerRef = useRef(createRequestTracker());
+  const muxedRetryVideoIdRef = useRef<string | null>(null);
   const queueEpochRef = useRef(0);
   const scrollPositionsRef = useRef<Record<string, number>>({});
   const unplayedShuffleRef = useRef<number[]>([]);
@@ -729,7 +730,7 @@ export function App() {
         }
       }
     },
-    [setRegionError]
+    [setRegionError, getMasterMediaEl, pushLog, playerSettings.audioQuality]
   );
 
   useEffect(() => {
@@ -1494,7 +1495,38 @@ export function App() {
       const master = getMasterMediaEl();
       const errCode = master?.error?.code ?? 'none';
       const errMsg = master?.error?.message || '';
-      pushLog('error', `Media error source=${source} code=${errCode} videoId=${currentTrackVideoIdRef.current || ''} ${errMsg}`.trim());
+      const vid = currentTrackVideoIdRef.current || '';
+      pushLog('error', `Media error source=${source} code=${errCode} videoId=${vid} ${errMsg}`.trim());
+
+      // Auto-retry once with muxed itag=18 (fixes 403 at >= 1 MB on PCs where YouTube blocks adaptive audio)
+      if (vid && source === 'audio' && muxedRetryVideoIdRef.current !== vid) {
+        muxedRetryVideoIdRef.current = vid;
+        const resumeTime = currentTimeRef.current > 1 ? currentTimeRef.current : 0;
+        pushLog('info', `Retrying with muxed fallback videoId=${vid}`);
+        window.potlyfy
+          .getStream(vid, true, playerSettings.audioQuality || 'high', true)
+          .then(fresh => {
+            if (currentTrackVideoIdRef.current !== vid || !fresh?.audioUrl) return;
+            setRegionError('stream', null);
+            setStreamUrls({ audioUrl: fresh.audioUrl, videoUrl: fresh.videoUrl });
+            setPlaying(true);
+            if (resumeTime > 0 && audioRef.current) {
+              const a = audioRef.current;
+              const seekOnce = () => {
+                try { a.currentTime = resumeTime; } catch {}
+              };
+              a.addEventListener('loadedmetadata', seekOnce, { once: true });
+            }
+          })
+          .catch(() => {
+            setPlaying(false);
+            setRegionError(
+              'stream',
+              'Erro ao reproduzir a mídia desta faixa. Verifique a conexão e tente novamente.'
+            );
+          });
+        return;
+      }
 
       if (audioRef.current) audioRef.current.pause();
       if (videoRef.current) videoRef.current.pause();
@@ -1505,7 +1537,7 @@ export function App() {
         'Erro ao reproduzir a mídia desta faixa. Verifique a conexão e tente novamente.'
       );
     },
-    [setRegionError]
+    [setRegionError, getMasterMediaEl, pushLog, playerSettings.audioQuality]
   );
 
   const cycleRepeat = useCallback(() => {

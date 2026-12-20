@@ -829,7 +829,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="diag-grid">
                   <div className="diag-card">
                     <span>{s.version}</span>
-                    <strong>Potlyfy Native 2.0.1</strong>
+                    <strong>Potlyfy Native 2.0.2</strong>
                   </div>
                   <div className="diag-card">
                     <span>{s.lastResponse}</span>

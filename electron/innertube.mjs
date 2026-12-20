@@ -134,7 +134,7 @@ function extractAlbumInfo(item, fallbackAlbum = '') {
   };
 }
 
-function normalizeTrack(item, fallbackCover = '', fallbackAlbum = '', fallbackAlbumBrowseId = '') {
+function normalizeTrack(item, fallbackCover = '', fallbackAlbum = '', fallbackAlbumBrowseId = '', fallbackArtist = '') {
   if (!item || item.type === 'Message') return null;
 
   const endpointBrowseId = item?.endpoint?.payload?.browseId || '';
@@ -191,7 +191,7 @@ function normalizeTrack(item, fallbackCover = '', fallbackAlbum = '', fallbackAl
   const track = {
     videoId,
     title,
-    artists: artists || 'Artista desconhecido',
+    artists: artists || fallbackArtist || 'Artista desconhecido',
     album,
     duration,
     durationSec,
@@ -1034,7 +1034,7 @@ export class PotlyfyBackend {
   }
 
   async getCollection(browseId, force = false) {
-    const key = `col:v4:${browseId}`;
+    const key = `col:v5:${browseId}`;
     const fetcher = async () => {
       const yt = await this.getClient();
       const isArtist = isArtistBrowseId(browseId);
@@ -1143,7 +1143,15 @@ export class PotlyfyBackend {
         const cover = pickBestThumb(album?.header?.thumbnails || album?.header?.thumbnail?.contents);
         const title = textOf(album?.header?.title) || 'Álbum';
         const subtitle = textOf(album?.header?.subtitle) || 'Álbum';
-        const tracks = (album?.contents || []).map(it => normalizeTrack(it, cover, title, browseId)).filter(Boolean);
+        const strapline = textOf(album?.header?.strapline_text_one) || '';
+        const fallbackArtist =
+          strapline ||
+          subtitle
+            .split(/•|·/)
+            .map(s => s.trim())
+            .find(s => s && !/^(single|ep|[áa]lbum|album|m[úu]sica|song|\d{4})$/i.test(s)) ||
+          '';
+        const tracks = (album?.contents || []).map(it => normalizeTrack(it, cover, title, browseId, fallbackArtist)).filter(Boolean);
         return { id: browseId, type: 'album', title, subtitle, cover, tracks };
       }
 
@@ -1618,11 +1626,13 @@ export class PotlyfyBackend {
         clearTimeout(timer);
         return false;
       }
-      // Algumas faixas (ex.: XDIYuchBaBw) aceitam 0-63 no client IOS mas retornam 403 após ~1 MB.
+      // Algumas faixas (ex.: XDIYuchBaBw, -sMHJojNg2A) aceitam bytes 0-63 em adaptive mas retornam 403 a partir de 1 MB.
       const cr = res.headers.get('content-range') || '';
       const totalMatch = /\/(\d+)$/.exec(cr.trim());
-      const total = totalMatch ? Number(totalMatch[1]) : 0;
-      if (total > 1_200_000) {
+      let clenParam = 0;
+      try { clenParam = Number(new URL(url).searchParams.get('clen') || 0); } catch {}
+      const total = totalMatch ? Number(totalMatch[1]) : clenParam;
+      if (total > 1_050_000 || total === 0) {
         const resMid = await fetch(url, {
           headers: { Range: 'bytes=1048576-1048639' },
           signal: controller.signal
@@ -1640,9 +1650,9 @@ export class PotlyfyBackend {
     }
   }
 
-  async getStream(videoId, force = false, quality = 'high') {
+  async getStream(videoId, force = false, quality = 'high', preferMuxed = false) {
     const qMode = quality === 'low' || quality === 'normal' ? quality : 'high';
-    const cacheKey = qMode === 'high' ? videoId : `${videoId}:${qMode}`;
+    const cacheKey = preferMuxed ? `${videoId}:muxed` : (qMode === 'high' ? videoId : `${videoId}:${qMode}`);
     if (force) {
       this.streamCache.delete(cacheKey);
     } else {
@@ -1658,12 +1668,32 @@ export class PotlyfyBackend {
       let videoUrl = '';
       let fallbackAdaptiveVideoUrl = '';
 
-      for (const client of ['IOS', 'TV_SIMPLY', 'YTMUSIC', 'TV', 'MWEB', 'WEB_EMBEDDED']) {
+      const clientOrder = preferMuxed
+        ? ['TV_SIMPLY', 'TV', 'IOS', 'YTMUSIC', 'MWEB', 'WEB_EMBEDDED']
+        : ['IOS', 'TV_SIMPLY', 'YTMUSIC', 'TV', 'MWEB', 'WEB_EMBEDDED'];
+
+      for (const client of clientOrder) {
         try {
           const info = await yt.getBasicInfo(videoId, { client });
           const sd = info?.streaming_data;
           if (!sd) continue;
           const allFormats = [...(sd.adaptive_formats || []), ...(sd.formats || [])];
+
+          if (preferMuxed && !audioUrl) {
+            const muxed = (sd.formats || [])
+              .filter(f => f.has_video && f.has_audio && (f.url || f.signature_cipher))
+              .sort((a, b) => (b.height || 0) - (a.height || 0));
+            for (const v of muxed) {
+              try {
+                const u = v.url || (await v.decipher(yt.session.player));
+                if (u && (await this._isPlayableStreamUrl(u))) {
+                  audioUrl = u;
+                  videoUrl = u;
+                  break;
+                }
+              } catch {}
+            }
+          }
 
           if (!audioUrl) {
             const targetBitrate = qMode === 'low' ? 64000 : qMode === 'normal' ? 128000 : 0;

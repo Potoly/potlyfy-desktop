@@ -12,7 +12,7 @@ contextBridge.exposeInMainWorld('potlyfy', {
   getCollection: (browseId, force = false) => ipcRenderer.invoke('potlyfy:collection', browseId, force),
   search: (query, filter = 'all') => ipcRenderer.invoke('potlyfy:search', query, filter),
   getSearchSuggestions: (query) => ipcRenderer.invoke('potlyfy:search-suggestions', query),
-  getStream: (videoId, force = false, quality = 'high') => ipcRenderer.invoke('potlyfy:stream', videoId, force, quality),
+  getStream: (videoId, force = false, quality = 'high', preferMuxed = false) => ipcRenderer.invoke('potlyfy:stream', videoId, force, quality, preferMuxed),
   prefetchStream: (videoId, quality = 'high') => ipcRenderer.invoke('potlyfy:prefetch-stream', videoId, quality),
   getUpNext: (videoId) => ipcRenderer.invoke('potlyfy:upnext', videoId),
   getRelated: (videoId) => ipcRenderer.invoke('potlyfy:related', videoId),

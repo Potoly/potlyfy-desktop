@@ -219,6 +219,8 @@ describe('App integration: errors, retry, race cancellation, empty states, scrol
 
     // Trigger <audio> onError and verify retry calls getStream(id, true)
     const audioEl = container.querySelector('audio')!;
+    // First error triggers automatic muxed itag=18 fallback retry; failing that shows the error banner
+    api.getStream.mockRejectedValueOnce(new Error('muxed fallback failed'));
     fireEvent.error(audioEl);
     expect(await screen.findByText(/erro ao reproduzir a mídia/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /tentar novamente/i }));

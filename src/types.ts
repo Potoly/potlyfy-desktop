@@ -183,7 +183,7 @@ export interface PotlyfyAPI {
   getCollection: (browseId: string, force?: boolean) => Promise<{ data: CollectionData; fromCache: boolean }>;
   search: (query: string, filter?: SearchFilter) => Promise<{ data: SearchData; fromCache: boolean }>;
   getSearchSuggestions: (query: string) => Promise<{ suggestions: SearchSuggestion[] }>;
-  getStream: (videoId: string, force?: boolean, quality?: AudioQuality) => Promise<StreamData>;
+  getStream: (videoId: string, force?: boolean, quality?: AudioQuality, preferMuxed?: boolean) => Promise<StreamData>;
   prefetchStream: (videoId: string, quality?: AudioQuality) => Promise<boolean>;
   getUpNext: (videoId: string) => Promise<{ data: { tracks: Track[] }; fromCache: boolean }>;
   getRelated: (videoId: string) => Promise<{ data: RelatedData; fromCache: boolean }>;

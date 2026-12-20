@@ -167,14 +167,18 @@ async function tryRefreshStreamEntry(entry) {
   if (!entry?.videoId || entry.refreshed || !backend) return false;
   entry.refreshed = true;
   try {
-    const fresh = await backend.getStream(entry.videoId, true);
+    // When adaptive stream returns 403 mid-track (e.g. >= 1 MB on some PCs/IPs), switch to muxed itag=18
+    const fresh = await backend.getStream(entry.videoId, true, 'high', true);
     const nextUrl = entry.kind === 'video' ? (fresh?.videoUrl || fresh?.audioUrl) : fresh?.audioUrl;
     if (!nextUrl || nextUrl === entry.url) return false;
     if (urlToToken.get(entry.url) === entry.token) urlToToken.delete(entry.url);
     entry.url = nextUrl;
     entry.client = detectStreamClient(nextUrl);
+    entry.totalSize = null;
+    entry.contentType = '';
     entry.expiresAt = Date.now() + STREAM_TOKEN_TTL_MS;
     if (entry.token) urlToToken.set(nextUrl, entry.token);
+    recordDiag('info', 'proxy', `Switched to muxed fallback client=${entry.client} videoId=${entry.videoId}`);
     return true;
   } catch {
     return false;
@@ -517,11 +521,11 @@ app.whenReady().then(async () => {
   ipcMain.handle('potlyfy:collection', (_, browseId, force) => backend.getCollection(String(browseId || ''), Boolean(force)));
   ipcMain.handle('potlyfy:search', (_, query, filter) => backend.search(String(query || ''), filter));
   ipcMain.handle('potlyfy:search-suggestions', (_, query) => backend.getSearchSuggestions(String(query || '')));
-  ipcMain.handle('potlyfy:stream', async (_, videoId, force, quality) => {
+  ipcMain.handle('potlyfy:stream', async (_, videoId, force, quality, preferMuxed) => {
     await ensureStreamProxy();
     const isForce = Boolean(force);
     const vid = String(videoId || '');
-    const stream = await backend.getStream(vid, isForce, quality || 'high');
+    const stream = await backend.getStream(vid, isForce, quality || 'high', Boolean(preferMuxed));
     const audioUrl = registerProxyUrl(stream.audioUrl, isForce, vid, 'audio');
     const videoUrl = !stream.videoUrl
       ? ''

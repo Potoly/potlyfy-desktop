@@ -519,7 +519,7 @@ app.whenReady().then(async () => {
   recordDiag('info', 'app', `Started Potlyfy Native v${app.getVersion?.() || '2.0.0'} on ${process.platform} ${process.arch}`);
   cache = new DiskRamCache(path.join(app.getPath('userData'), 'cache'));
   backend = new PotlyfyBackend(cache, getMusicCookieString);
-  spotify = new SpotifyClient(app.getPath('userData'));
+  spotify = new SpotifyClient(app.getPath('userData'), (level, scope, msg) => recordDiag(level, scope, msg));
   await ensureStreamProxy().catch(() => {});
 
   ipcMain.handle('potlyfy:auth-status', () => backend.isLoggedIn());
@@ -529,7 +529,14 @@ app.whenReady().then(async () => {
   ipcMain.handle('potlyfy:playlists', (_, force) => backend.getLibraryPlaylists(Boolean(force)));
   ipcMain.handle('potlyfy:library', (_, force) => backend.getLibrary(Boolean(force)));
   ipcMain.handle('potlyfy:collection', (_, browseId, force) => backend.getCollection(String(browseId || ''), Boolean(force)));
-  ipcMain.handle('potlyfy:search', (_, query, filter) => backend.search(String(query || ''), filter));
+  ipcMain.handle('potlyfy:search', async (_, query, filter) => {
+    try {
+      return await backend.search(String(query || ''), filter);
+    } catch (err) {
+      recordDiag('error', 'search', `Search failed query="${String(query || '').slice(0, 60)}" filter=${String(filter || 'all')}: ${err?.message || err}`);
+      throw err;
+    }
+  });
   ipcMain.handle('potlyfy:search-suggestions', (_, query) => backend.getSearchSuggestions(String(query || '')));
   ipcMain.handle('potlyfy:stream', async (_, videoId, force, quality, preferMuxed) => {
     await ensureStreamProxy();
@@ -722,6 +729,7 @@ app.whenReady().then(async () => {
   ipcMain.handle('potlyfy:spotify-status', () => spotify.getStatus());
   ipcMain.handle('potlyfy:spotify-set-client-id', (_, id) => spotify.setClientId(String(id || '')));
   ipcMain.handle('potlyfy:spotify-connect', () => spotify.connect(mainWin));
+  ipcMain.handle('potlyfy:spotify-connect-pkce', () => spotify.connectWithPkce(mainWin));
   ipcMain.handle('potlyfy:spotify-disconnect', () => spotify.disconnect());
   ipcMain.handle('potlyfy:spotify-playlists', async () => {
     try { return { ok: true, playlists: await spotify.getPlaylists() }; }

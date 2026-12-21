@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { BrowserWindow, session } from 'electron';
 
@@ -7,13 +9,46 @@ const SPOTIFY_LOGIN_URL =
   'https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F';
 const SPOTIFY_TOKEN_URL =
   'https://open.spotify.com/get_access_token?reason=transport&productType=web_player';
+const SPOTIFY_ACCOUNTS_AUTH_URL = 'https://accounts.spotify.com/authorize';
+const SPOTIFY_ACCOUNTS_TOKEN_URL = 'https://accounts.spotify.com/api/token';
+const REDIRECT_PORT = 43821;
+const REDIRECT_URI = `http://127.0.0.1:${REDIRECT_PORT}/spotify/callback`;
+const PKCE_SCOPES =
+  'playlist-read-private playlist-read-collaborative user-library-read user-top-read user-read-recently-played';
+const CONNECT_TOTAL_TIMEOUT_MS = 120_000;
+const SPDC_TOKEN_TIMEOUT_MS = 25_000;
+const PKCE_TIMEOUT_MS = 180_000;
+const POLL_INTERVAL_MS = 1200;
+const WEB_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+function base64Url(buf) {
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function isUsableToken(tok) {
+  if (typeof tok !== 'string') return false;
+  const trimmed = tok.trim();
+  if (trimmed.length <= 20) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'anonymous' || lower === 'null' || lower === 'undefined') return false;
+  return true;
+}
 
 export class SpotifyClient {
-  constructor(userDataDir) {
+  constructor(userDataDir, logger = null) {
     this.storePath = path.join(userDataDir, 'spotify-session.json');
+    this.logger = typeof logger === 'function' ? logger : null;
     this.data = this._load();
     this._refreshPromise = null;
     this._connectPromise = null;
+  }
+
+  _log(level, message) {
+    if (!this.logger) return;
+    try {
+      this.logger(level, 'spotify', String(message || ''));
+    } catch {}
   }
 
   _load() {
@@ -36,34 +71,43 @@ export class SpotifyClient {
   }
 
   getClientId() {
-    return '';
+    return typeof this.data.clientId === 'string' ? this.data.clientId.trim() : '';
   }
 
-  setClientId() {
-    return { ok: true, clientId: '' };
+  setClientId(id) {
+    const clean = String(id || '').trim();
+    this.data.clientId = clean;
+    this._save();
+    return { ok: true, clientId: clean };
   }
 
   isConnected() {
-    return Boolean(this.data.connected && (this.data.accessToken || this.data.hasSpDc));
+    return Boolean(
+      this.data.connected && (this.data.accessToken || this.data.refreshToken || this.data.hasSpDc)
+    );
   }
 
   getStatus() {
+    const authMode = this.data.authMode || (this.data.refreshToken ? 'pkce' : this.data.hasSpDc ? 'web' : '');
     return {
       connected: this.isConnected(),
-      clientId: '',
-      redirectUri: '',
+      clientId: this.getClientId(),
+      redirectUri: REDIRECT_URI,
+      authMode,
       profile: this.data.profile || null
     };
   }
 
   async disconnect() {
-    this.data = {};
+    const savedClientId = this.getClientId();
+    this.data = savedClientId ? { clientId: savedClientId } : {};
     this._save();
     try {
       const ses = this._getSession();
       await ses.clearStorageData();
       await ses.clearCache();
     } catch {}
+    this._log('info', 'Disconnected Spotify session and cleared partition storage.');
     return { ok: true };
   }
 
@@ -80,26 +124,160 @@ export class SpotifyClient {
   async _fetchWebToken(ses) {
     try {
       const cookies = await ses.cookies.get({ url: 'https://open.spotify.com' });
-      if (!cookies.some(c => c.name === 'sp_dc' && c.value)) return null;
+      if (!cookies.some(c => c.name === 'sp_dc' && c.value)) {
+        return { token: null, status: 'no_sp_dc' };
+      }
       const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
 
       const res = await fetch(SPOTIFY_TOKEN_URL, {
         headers: {
           Cookie: cookieHeader,
           Accept: 'application/json',
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+          'User-Agent': WEB_USER_AGENT
         }
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        return { token: null, status: String(res.status) };
+      }
       const json = await res.json();
-      if (!json?.accessToken || json?.isAnonymous) return null;
+      if (!json?.accessToken || json?.isAnonymous === true) {
+        return { token: null, status: `${res.status}:anon_or_empty` };
+      }
+      const accessToken = String(json.accessToken).trim();
+      if (!isUsableToken(accessToken)) {
+        return { token: null, status: `${res.status}:invalid` };
+      }
       return {
-        accessToken: String(json.accessToken),
-        expiresAt: Number(json.accessTokenExpirationTimestampMs) || Date.now() + 3600_000
+        token: {
+          accessToken,
+          expiresAt: Number(json.accessTokenExpirationTimestampMs) || Date.now() + 3600_000
+        },
+        status: String(res.status)
       };
     } catch {
+      return { token: null, status: 'err' };
+    }
+  }
+
+  async _extractPageToken(win) {
+    if (!win || win.isDestroyed()) return null;
+    try {
+      const url = win.webContents.getURL() || '';
+      if (!url.includes('open.spotify.com')) return null;
+      const result = await win.webContents.executeJavaScript(
+        `(() => {
+          try {
+            const isValid = (tok) => typeof tok === 'string' && tok.trim().length > 20;
+            const sessionEl = document.getElementById('session');
+            if (sessionEl && sessionEl.textContent) {
+              const parsed = JSON.parse(sessionEl.textContent);
+              if (parsed && parsed.isAnonymous !== true && isValid(parsed.accessToken)) {
+                return {
+                  accessToken: parsed.accessToken.trim(),
+                  expiresAt: Number(parsed.accessTokenExpirationTimestampMs) || 0,
+                  source: 'script#session'
+                };
+              }
+            }
+            const initState = window.__INITIAL_STATE__;
+            if (initState && typeof initState === 'object') {
+              const sess = initState.session;
+              if (sess && sess.isAnonymous !== true && isValid(sess.accessToken)) {
+                return {
+                  accessToken: sess.accessToken.trim(),
+                  expiresAt: Number(sess.accessTokenExpirationTimestampMs) || 0,
+                  source: '__INITIAL_STATE__.session'
+                };
+              }
+            }
+            if (window.localStorage) {
+              for (let i = 0; i < window.localStorage.length; i++) {
+                const key = window.localStorage.key(i) || '';
+                if (!/token|session|auth/i.test(key)) continue;
+                const raw = window.localStorage.getItem(key);
+                if (!raw || raw.length > 65536) continue;
+                try {
+                  const obj = JSON.parse(raw);
+                  if (obj && obj.isAnonymous !== true && isValid(obj.accessToken)) {
+                    return {
+                      accessToken: obj.accessToken.trim(),
+                      expiresAt: Number(obj.accessTokenExpirationTimestampMs || obj.expiresAt) || 0,
+                      source: 'localStorage'
+                    };
+                  }
+                } catch {}
+              }
+            }
+          } catch {}
+          return null;
+        })()`,
+        true
+      );
+      if (result && isUsableToken(result.accessToken)) {
+        return {
+          accessToken: String(result.accessToken).trim(),
+          expiresAt: Number(result.expiresAt) || Date.now() + 3600_000,
+          source: result.source || 'page'
+        };
+      }
       return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async _validateProfile(accessToken) {
+    try {
+      const meRes = await fetch('https://api.spotify.com/v1/me', {
+        headers: { Authorization: `Bearer ${accessToken}` }
+      });
+      if (!meRes.ok) {
+        return { ok: false, status: String(meRes.status), profile: null };
+      }
+      const me = await meRes.json();
+      return {
+        ok: true,
+        status: String(meRes.status),
+        profile: {
+          id: me.id,
+          name: me.display_name || me.id,
+          avatar: me.images?.[0]?.url || ''
+        }
+      };
+    } catch {
+      return { ok: false, status: 'err', profile: null };
+    }
+  }
+
+  async _refreshPkceToken() {
+    const clientId = this.getClientId();
+    const refreshToken = this.data.refreshToken;
+    if (!clientId || !refreshToken) return false;
+    try {
+      const body = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: clientId
+      });
+      const res = await fetch(SPOTIFY_ACCOUNTS_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString()
+      });
+      this._log(res.ok ? 'info' : 'warn', `PKCE refresh HTTP ${res.status}`);
+      if (!res.ok) return false;
+      const json = await res.json();
+      if (!isUsableToken(json?.access_token)) return false;
+      this.data.authMode = 'pkce';
+      this.data.accessToken = String(json.access_token).trim();
+      if (json.refresh_token) this.data.refreshToken = String(json.refresh_token);
+      this.data.expiresAt = Date.now() + (Number(json.expires_in) || 3600) * 1000;
+      this.data.connected = true;
+      this._save();
+      return true;
+    } catch {
+      this._log('warn', 'PKCE refresh HTTP err');
+      return false;
     }
   }
 
@@ -110,11 +288,16 @@ export class SpotifyClient {
     if (this._refreshPromise) return this._refreshPromise;
     this._refreshPromise = (async () => {
       try {
+        if (this.data.authMode === 'pkce' && this.data.refreshToken && this.getClientId()) {
+          return await this._refreshPkceToken();
+        }
         const ses = this._getSession();
-        const tok = await this._fetchWebToken(ses);
-        if (!tok?.accessToken) return false;
-        this.data.accessToken = tok.accessToken;
-        this.data.expiresAt = tok.expiresAt;
+        const { token, status } = await this._fetchWebToken(ses);
+        this._log(token ? 'info' : 'warn', `web refresh get_access_token HTTP ${status}`);
+        if (!token?.accessToken) return false;
+        this.data.authMode = 'web';
+        this.data.accessToken = token.accessToken;
+        this.data.expiresAt = token.expiresAt;
         this.data.hasSpDc = true;
         this.data.connected = true;
         this._save();
@@ -154,12 +337,35 @@ export class SpotifyClient {
       let checking = false;
       let capturedBearer = '';
       let pollTimer = null;
+      let totalTimer = null;
+      let spDcTimer = null;
+      let spDcSeen = false;
       let loginWin = null;
+      const rejectedTokens = new Set();
+
+      const diag = {
+        spDc: 'absent',
+        tokenHttp: 'none',
+        pageExtract: 'miss',
+        bearerCaptured: 'no',
+        meHttp: 'none'
+      };
+
+      const formatDiag = () =>
+        `sp_dc=${diag.spDc}, get_access_token HTTP ${diag.tokenHttp}, page_extract=${diag.pageExtract}, bearer_captured=${diag.bearerCaptured}, /me HTTP ${diag.meHttp}`;
 
       const cleanup = () => {
         if (pollTimer) {
           clearInterval(pollTimer);
           pollTimer = null;
+        }
+        if (totalTimer) {
+          clearTimeout(totalTimer);
+          totalTimer = null;
+        }
+        if (spDcTimer) {
+          clearTimeout(spDcTimer);
+          spDcTimer = null;
         }
         try {
           ses.webRequest.onBeforeSendHeaders(null);
@@ -174,6 +380,7 @@ export class SpotifyClient {
           try { loginWin.close(); } catch {}
         }
         this._connectPromise = null;
+        this._log(result?.ok ? 'info' : 'warn', `connect finished ok=${Boolean(result?.ok)} (${formatDiag()})`);
         resolve(result);
       };
 
@@ -182,43 +389,76 @@ export class SpotifyClient {
         checking = true;
         try {
           const spDc = await this._getSpDcCookie(ses);
-          if (!spDc) return;
-
-          let accessToken = '';
-          let expiresAt = Date.now() + 3600_000;
-
-          const webTok = await this._fetchWebToken(ses);
-          if (webTok?.accessToken) {
-            accessToken = webTok.accessToken;
-            expiresAt = webTok.expiresAt;
-          } else if (capturedBearer) {
-            accessToken = capturedBearer;
-          } else {
-            // Wait for open.spotify.com to finish loading and trigger an authenticated API call
+          if (!spDc) {
+            diag.spDc = 'absent';
             return;
           }
+          diag.spDc = 'present';
+          if (!spDcSeen) {
+            spDcSeen = true;
+            this._log('info', 'sp_dc cookie detected; attempting token extraction.');
+            spDcTimer = setTimeout(() => {
+              done({
+                ok: false,
+                error: 'Signed in to Spotify, but could not obtain an API token. You can retry or use Advanced PKCE login in Settings.'
+              });
+            }, SPDC_TOKEN_TIMEOUT_MS);
+          }
 
-          this.data.accessToken = accessToken;
-          this.data.expiresAt = expiresAt;
-          this.data.hasSpDc = true;
-          this.data.connected = true;
+          const candidates = [];
 
-          try {
-            const meRes = await fetch('https://api.spotify.com/v1/me', {
-              headers: { Authorization: `Bearer ${accessToken}` }
+          const webRes = await this._fetchWebToken(ses);
+          diag.tokenHttp = webRes.status;
+          if (webRes.token?.accessToken && !rejectedTokens.has(webRes.token.accessToken)) {
+            candidates.push({
+              accessToken: webRes.token.accessToken,
+              expiresAt: webRes.token.expiresAt,
+              source: 'web_token'
             });
-            if (meRes.ok) {
-              const me = await meRes.json();
-              this.data.profile = {
-                id: me.id,
-                name: me.display_name || me.id,
-                avatar: me.images?.[0]?.url || ''
-              };
-            }
-          } catch {}
+          }
 
-          this._save();
-          done({ ok: true, profile: this.data.profile || null });
+          const pageTok = await this._extractPageToken(loginWin);
+          if (pageTok?.accessToken) {
+            diag.pageExtract = 'ok';
+            if (!rejectedTokens.has(pageTok.accessToken)) {
+              candidates.push({
+                accessToken: pageTok.accessToken,
+                expiresAt: pageTok.expiresAt,
+                source: 'page_extract'
+              });
+            }
+          } else if (diag.pageExtract !== 'ok') {
+            diag.pageExtract = 'miss';
+          }
+
+          if (capturedBearer && !rejectedTokens.has(capturedBearer)) {
+            candidates.push({
+              accessToken: capturedBearer,
+              expiresAt: Date.now() + 3600_000,
+              source: 'bearer_header'
+            });
+          }
+
+          for (const candidate of candidates) {
+            if (finished) return;
+            const me = await this._validateProfile(candidate.accessToken);
+            diag.meHttp = me.status;
+            if (me.ok) {
+              this.data.authMode = 'web';
+              this.data.accessToken = candidate.accessToken;
+              this.data.expiresAt = candidate.expiresAt;
+              this.data.hasSpDc = true;
+              this.data.connected = true;
+              this.data.profile = me.profile;
+              this._save();
+              done({ ok: true, profile: me.profile });
+              return;
+            }
+            if (me.status === '401' || me.status === '403') {
+              rejectedTokens.add(candidate.accessToken);
+              this._log('warn', `Rejected candidate token from ${candidate.source}: /me HTTP ${me.status}`);
+            }
+          }
         } finally {
           checking = false;
         }
@@ -226,15 +466,16 @@ export class SpotifyClient {
 
       try {
         ses.webRequest.onBeforeSendHeaders(
-          { urls: ['https://api.spotify.com/*', 'https://api-partner.spotify.com/*'] },
+          { urls: ['*://*.spotify.com/*'] },
           (details, callback) => {
             try {
               const headers = details.requestHeaders || {};
               const auth = headers.Authorization || headers.authorization || '';
               if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
                 const tok = auth.slice(7).trim();
-                if (tok && tok.length > 20) {
+                if (isUsableToken(tok) && !rejectedTokens.has(tok) && tok !== capturedBearer) {
                   capturedBearer = tok;
+                  diag.bearerCaptured = 'yes';
                   tryFinalize();
                 }
               }
@@ -245,8 +486,11 @@ export class SpotifyClient {
       } catch {}
 
       loginWin = new BrowserWindow({
-        width: 500,
-        height: 700,
+        width: 520,
+        height: 720,
+        show: true,
+        center: true,
+        autoHideMenuBar: true,
         parent: parentWin || undefined,
         title: 'Connect Spotify — Potlyfy',
         webPreferences: {
@@ -259,6 +503,9 @@ export class SpotifyClient {
       loginWin.webContents.on('did-navigate', () => {
         tryFinalize();
       });
+      loginWin.webContents.on('did-redirect-navigation', () => {
+        tryFinalize();
+      });
       loginWin.webContents.on('did-finish-load', () => {
         tryFinalize();
       });
@@ -266,11 +513,189 @@ export class SpotifyClient {
         done({ ok: false, error: 'Login window closed.' });
       });
 
+      totalTimer = setTimeout(() => {
+        done({ ok: false, error: 'Spotify login timed out.' });
+      }, CONNECT_TOTAL_TIMEOUT_MS);
+
       pollTimer = setInterval(() => {
         tryFinalize();
-      }, 1500);
+      }, POLL_INTERVAL_MS);
 
-      loginWin.loadURL(SPOTIFY_LOGIN_URL);
+      this._log('info', 'Opening embedded Spotify login window.');
+      loginWin.loadURL(SPOTIFY_LOGIN_URL).catch(() => {
+        done({ ok: false, error: 'Failed to load Spotify login page.' });
+      });
+      try { loginWin.focus(); } catch {}
+    });
+
+    return this._connectPromise;
+  }
+
+  async connectWithPkce(parentWin) {
+    if (this._connectPromise) return this._connectPromise;
+
+    const clientId = this.getClientId();
+    if (!clientId) {
+      return { ok: false, error: 'Spotify Client ID is required for PKCE login.' };
+    }
+
+    const codeVerifier = base64Url(crypto.randomBytes(64));
+    const codeChallenge = base64Url(crypto.createHash('sha256').update(codeVerifier).digest());
+    const state = base64Url(crypto.randomBytes(16));
+
+    const authUrl = new URL(SPOTIFY_ACCOUNTS_AUTH_URL);
+    authUrl.searchParams.set('client_id', clientId);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('redirect_uri', REDIRECT_URI);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+    authUrl.searchParams.set('code_challenge', codeChallenge);
+    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('scope', PKCE_SCOPES);
+
+    this._connectPromise = new Promise((resolve) => {
+      let finished = false;
+      let server = null;
+      let loginWin = null;
+      let timer = null;
+
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (server) {
+          try { server.closeAllConnections?.(); } catch {}
+          try { server.close(); } catch {}
+          server = null;
+        }
+      };
+
+      const done = (result) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        if (loginWin && !loginWin.isDestroyed()) {
+          try { loginWin.close(); } catch {}
+        }
+        this._connectPromise = null;
+        this._log(result?.ok ? 'info' : 'warn', `PKCE connect finished ok=${Boolean(result?.ok)}`);
+        resolve(result);
+      };
+
+      const exchangeCode = async (code) => {
+        try {
+          const body = new URLSearchParams({
+            client_id: clientId,
+            grant_type: 'authorization_code',
+            code,
+            redirect_uri: REDIRECT_URI,
+            code_verifier: codeVerifier
+          });
+          const res = await fetch(SPOTIFY_ACCOUNTS_TOKEN_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body.toString()
+          });
+          this._log(res.ok ? 'info' : 'warn', `PKCE token exchange HTTP ${res.status}`);
+          if (!res.ok) {
+            done({ ok: false, error: `Spotify token exchange failed (HTTP ${res.status}).` });
+            return;
+          }
+          const json = await res.json();
+          if (!isUsableToken(json?.access_token)) {
+            done({ ok: false, error: 'Spotify returned an empty access token.' });
+            return;
+          }
+          const accessToken = String(json.access_token).trim();
+          const me = await this._validateProfile(accessToken);
+          this._log(me.ok ? 'info' : 'warn', `PKCE /me HTTP ${me.status}`);
+          if (!me.ok) {
+            done({ ok: false, error: `Failed to verify Spotify profile (HTTP ${me.status}).` });
+            return;
+          }
+
+          this.data.authMode = 'pkce';
+          this.data.clientId = clientId;
+          this.data.accessToken = accessToken;
+          this.data.refreshToken = json.refresh_token ? String(json.refresh_token) : '';
+          this.data.expiresAt = Date.now() + (Number(json.expires_in) || 3600) * 1000;
+          this.data.connected = true;
+          this.data.profile = me.profile;
+          this._save();
+          done({ ok: true, profile: me.profile });
+        } catch {
+          done({ ok: false, error: 'Spotify PKCE token exchange failed.' });
+        }
+      };
+
+      server = http.createServer((req, res) => {
+        try {
+          const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${REDIRECT_PORT}`);
+          if (reqUrl.pathname !== '/spotify/callback') {
+            res.writeHead(404);
+            res.end('Not found');
+            return;
+          }
+          const errParam = reqUrl.searchParams.get('error');
+          const code = reqUrl.searchParams.get('code');
+          const retState = reqUrl.searchParams.get('state');
+
+          if (errParam) {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end('<html><body><h3>Spotify login cancelled.</h3><p>You can close this window.</p></body></html>');
+            done({ ok: false, error: `Spotify auth error: ${errParam}` });
+            return;
+          }
+          if (!code || retState !== state) {
+            res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end('<html><body><h3>Invalid Spotify callback.</h3><p>You can close this window.</p></body></html>');
+            done({ ok: false, error: 'Invalid Spotify OAuth callback state.' });
+            return;
+          }
+
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<html><body><h3>Spotify connected.</h3><p>You can close this window.</p></body></html>');
+          exchangeCode(code);
+        } catch {
+          res.writeHead(500);
+          res.end('Error');
+          done({ ok: false, error: 'Callback handler error.' });
+        }
+      });
+
+      server.on('error', (err) => {
+        done({ ok: false, error: `Could not start callback server on port ${REDIRECT_PORT}: ${err?.message || err}` });
+      });
+
+      server.listen(REDIRECT_PORT, '127.0.0.1', () => {
+        if (finished) return;
+        loginWin = new BrowserWindow({
+          width: 520,
+          height: 720,
+          show: true,
+          center: true,
+          autoHideMenuBar: true,
+          parent: parentWin || undefined,
+          title: 'Connect Spotify (PKCE) — Potlyfy',
+          webPreferences: {
+            partition: SPOTIFY_PARTITION,
+            contextIsolation: true,
+            nodeIntegration: false
+          }
+        });
+        loginWin.on('closed', () => {
+          done({ ok: false, error: 'Login window closed.' });
+        });
+        this._log('info', 'Opening Spotify PKCE OAuth window.');
+        loginWin.loadURL(authUrl.toString()).catch(() => {
+          done({ ok: false, error: 'Failed to load Spotify authorization page.' });
+        });
+        try { loginWin.focus(); } catch {}
+      });
+
+      timer = setTimeout(() => {
+        done({ ok: false, error: 'Spotify PKCE login timed out.' });
+      }, PKCE_TIMEOUT_MS);
     });
 
     return this._connectPromise;

@@ -39,6 +39,7 @@ contextBridge.exposeInMainWorld('potlyfy', {
   spotifyStatus: () => ipcRenderer.invoke('potlyfy:spotify-status'),
   spotifySetClientId: (id) => ipcRenderer.invoke('potlyfy:spotify-set-client-id', id),
   spotifyConnect: () => ipcRenderer.invoke('potlyfy:spotify-connect'),
+  spotifyConnectPkce: () => ipcRenderer.invoke('potlyfy:spotify-connect-pkce'),
   spotifyDisconnect: () => ipcRenderer.invoke('potlyfy:spotify-disconnect'),
   spotifyPlaylists: () => ipcRenderer.invoke('potlyfy:spotify-playlists'),
   spotifyImportById: (id, name) => ipcRenderer.invoke('potlyfy:spotify-import-by-id', id, name),

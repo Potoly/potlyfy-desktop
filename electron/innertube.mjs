@@ -1208,7 +1208,6 @@ export class PotlyfyBackend {
     const key = `search:v2:${normalizedFilter}:${q.toLowerCase()}`;
     return this._cached(key, 5 * 60_000, async () => {
       const yt = await this.getClient();
-      const res = await yt.music.search(q, normalizedFilter !== 'all' ? { type: normalizedFilter } : undefined);
       const songs = [];
       const albums = [];
       const playlists = [];
@@ -1233,62 +1232,240 @@ export class PotlyfyBackend {
       };
 
       const handleItem = (item) => {
-        if (!item || item.type === 'Message') return;
-        if (
-          item?.item_type === 'song' ||
-          item?.item_type === 'video' ||
-          normalizedFilter === 'song' ||
-          normalizedFilter === 'video'
-        ) {
-          const t = normalizeTrack(item);
-          if (t) {
-            pushSong(t);
-            return;
+        try {
+          if (!item || item.type === 'Message') return;
+          if (
+            item?.item_type === 'song' ||
+            item?.item_type === 'video' ||
+            normalizedFilter === 'song' ||
+            normalizedFilter === 'video'
+          ) {
+            const t = normalizeTrack(item);
+            if (t) {
+              pushSong(t);
+              return;
+            }
           }
-        }
-        const c = normalizeCard(item);
-        if (!c) return;
-        if ((c.type === 'song' || c.type === 'video') && c.videoId) {
-          const t = normalizeTrack(item);
-          if (t) pushSong(t);
-        } else {
-          pushCard(c);
+          const c = normalizeCard(item);
+          if (!c) return;
+          if ((c.type === 'song' || c.type === 'video') && c.videoId) {
+            const t = normalizeTrack(item);
+            if (t) pushSong(t);
+          } else {
+            pushCard(c);
+          }
+        } catch {}
+      };
+
+      const consumeParsedSearch = (res) => {
+        for (const shelf of (res?.contents || [])) {
+          try {
+            if (shelf?.type === 'MusicCardShelf') {
+              const tapPayload = shelf?.on_tap?.payload || {};
+              const topCard = normalizeCard({
+                title: shelf?.title,
+                subtitle: shelf?.subtitle,
+                thumbnail: shelf?.thumbnail,
+                endpoint: shelf?.on_tap,
+                id: tapPayload?.videoId || tapPayload?.browseId || '',
+                video_id: tapPayload?.videoId || ''
+              });
+              if (topCard) {
+                if (topCard.videoId && !topCard.browseId) {
+                  const t = normalizeTrack({
+                    title: shelf?.title,
+                    subtitle: shelf?.subtitle,
+                    thumbnail: shelf?.thumbnail,
+                    endpoint: shelf?.on_tap,
+                    video_id: topCard.videoId
+                  });
+                  if (t) pushSong(t);
+                } else {
+                  pushCard(topCard);
+                }
+              }
+              for (const subItem of (shelf?.contents || [])) {
+                handleItem(subItem);
+              }
+              continue;
+            }
+
+            for (const item of (shelf?.contents || [])) {
+              handleItem(item);
+            }
+          } catch {}
         }
       };
 
-      for (const shelf of (res?.contents || [])) {
-        if (shelf?.type === 'MusicCardShelf') {
-          const tapPayload = shelf?.on_tap?.payload || {};
-          const topCard = normalizeCard({
-            title: shelf.title,
-            subtitle: shelf.subtitle,
-            thumbnail: shelf.thumbnail,
-            endpoint: shelf.on_tap,
-            id: tapPayload.videoId || tapPayload.browseId || '',
-            video_id: tapPayload.videoId || ''
-          });
-          if (topCard) {
-            if (topCard.videoId && !topCard.browseId) {
-              const t = normalizeTrack({
-                title: shelf.title,
-                subtitle: shelf.subtitle,
-                thumbnail: shelf.thumbnail,
-                endpoint: shelf.on_tap,
-                video_id: topCard.videoId
-              });
+      const rawTextOf = (node) => {
+        if (!node) return '';
+        if (typeof node === 'string') return node;
+        if (typeof node.simpleText === 'string') return node.simpleText;
+        if (Array.isArray(node.runs)) return node.runs.map(r => r?.text || '').join('');
+        return typeof node.text === 'string' ? node.text : '';
+      };
+
+      const parseRawRenderer = (renderer) => {
+        try {
+          if (!renderer || typeof renderer !== 'object') return;
+          const card = renderer.musicCardShelfRenderer;
+          if (card) {
+            const title = rawTextOf(card?.title);
+            const subtitle = rawTextOf(card?.subtitle);
+            const thumbs = card?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+            const cover = pickBestThumb(Array.isArray(thumbs) ? thumbs.filter(Boolean) : []);
+            const nav = card?.title?.runs?.[0]?.navigationEndpoint || card?.onTap || {};
+            const videoId = nav?.watchEndpoint?.videoId || '';
+            const browseId = nav?.browseEndpoint?.browseId || '';
+            const pageType = nav?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType || '';
+            if (videoId) {
+              const t = normalizeTrack({ title, subtitle, thumbnails: cover ? [{ url: cover }] : [], video_id: videoId });
               if (t) pushSong(t);
-            } else {
-              pushCard(topCard);
+            } else if (browseId) {
+              const type = pageType.includes('ARTIST') || isArtistBrowseId(browseId)
+                ? 'artist'
+                : pageType.includes('ALBUM') || isAlbumBrowseId(browseId)
+                  ? 'album'
+                  : 'playlist';
+              const c = normalizeCard({ id: browseId, type, title, subtitle, browseId, thumbnails: cover ? [{ url: cover }] : [] });
+              if (c) pushCard(c);
+            }
+            for (const sub of (card?.contents || [])) {
+              parseRawRenderer(sub);
+            }
+            return;
+          }
+
+          const resp = renderer.musicResponsiveListItemRenderer;
+          if (resp) {
+            const cols = Array.isArray(resp?.flexColumns) ? resp.flexColumns : [];
+            const col0 = cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text;
+            const col1 = cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text;
+            const title = rawTextOf(col0);
+            const subtitle = rawTextOf(col1);
+            const thumbs = resp?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+            const cover = pickBestThumb(Array.isArray(thumbs) ? thumbs.filter(Boolean) : []);
+            const watchVideoId =
+              resp?.playlistItemData?.videoId ||
+              col0?.runs?.[0]?.navigationEndpoint?.watchEndpoint?.videoId ||
+              resp?.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId ||
+              '';
+            const browseEndpoint =
+              resp?.navigationEndpoint?.browseEndpoint ||
+              col0?.runs?.[0]?.navigationEndpoint?.browseEndpoint ||
+              null;
+            const browseId = browseEndpoint?.browseId || '';
+            const pageType = browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType || '';
+
+            if (watchVideoId && (normalizedFilter === 'song' || normalizedFilter === 'video' || !browseId || normalizedFilter === 'all')) {
+              const t = normalizeTrack({
+                title,
+                subtitle,
+                video_id: watchVideoId,
+                thumbnails: cover ? [{ url: cover }] : []
+              });
+              if (t) {
+                pushSong(t);
+                return;
+              }
+            }
+            if (browseId) {
+              const type = pageType.includes('ARTIST') || isArtistBrowseId(browseId)
+                ? 'artist'
+                : pageType.includes('ALBUM') || isAlbumBrowseId(browseId)
+                  ? 'album'
+                  : 'playlist';
+              const c = normalizeCard({ id: browseId, type, title, subtitle, browseId, thumbnails: cover ? [{ url: cover }] : [] });
+              if (c) pushCard(c);
+            }
+            return;
+          }
+
+          const twoRow = renderer.musicTwoRowItemRenderer;
+          if (twoRow) {
+            const title = rawTextOf(twoRow?.title);
+            const subtitle = rawTextOf(twoRow?.subtitle);
+            const thumbs = twoRow?.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+            const cover = pickBestThumb(Array.isArray(thumbs) ? thumbs.filter(Boolean) : []);
+            const nav = twoRow?.navigationEndpoint || {};
+            const videoId = nav?.watchEndpoint?.videoId || '';
+            const browseId = nav?.browseEndpoint?.browseId || '';
+            const pageType = nav?.browseEndpoint?.browseEndpointContextSupportedConfigs?.browseEndpointContextMusicConfig?.pageType || '';
+            if (videoId) {
+              const t = normalizeTrack({ title, subtitle, video_id: videoId, thumbnails: cover ? [{ url: cover }] : [] });
+              if (t) pushSong(t);
+            } else if (browseId) {
+              const type = pageType.includes('ARTIST') || isArtistBrowseId(browseId)
+                ? 'artist'
+                : pageType.includes('ALBUM') || isAlbumBrowseId(browseId)
+                  ? 'album'
+                  : 'playlist';
+              const c = normalizeCard({ id: browseId, type, title, subtitle, browseId, thumbnails: cover ? [{ url: cover }] : [] });
+              if (c) pushCard(c);
             }
           }
-          for (const subItem of (shelf?.contents || [])) {
-            handleItem(subItem);
-          }
-          continue;
-        }
+        } catch {}
+      };
 
-        for (const item of (shelf?.contents || [])) {
-          handleItem(item);
+      const rawFallbackSearch = async () => {
+        const FILTER_PARAMS = {
+          song: 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D',
+          video: 'EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D',
+          album: 'EgWKAQIYAWoKEAkQBRAKEAMQBA%3D%3D',
+          playlist: 'EgWKAQIoAWoKEAkQBRAKEAMQBA%3D%3D',
+          artist: 'EgWKAQIgAWoKEAkQBRAKEAMQBA%3D%3D'
+        };
+        const params = normalizedFilter !== 'all' ? FILTER_PARAMS[normalizedFilter] : undefined;
+        const payload = { client: 'YTMUSIC', query: q, ...(params ? { params } : {}) };
+        const rawResp = await yt.actions.execute('/search', payload);
+        const root = rawResp?.data || rawResp || {};
+        const tabs = root?.contents?.tabbedSearchResultsRenderer?.tabs || [];
+        const sectionLists = [];
+        for (const tab of tabs) {
+          const sl = tab?.tabRenderer?.content?.sectionListRenderer?.contents;
+          if (Array.isArray(sl)) sectionLists.push(...sl);
+        }
+        if (Array.isArray(root?.contents?.sectionListRenderer?.contents)) {
+          sectionLists.push(...root.contents.sectionListRenderer.contents);
+        }
+        for (const sec of sectionLists) {
+          try {
+            if (sec?.musicCardShelfRenderer) {
+              parseRawRenderer(sec);
+              continue;
+            }
+            const items =
+              sec?.musicShelfRenderer?.contents ||
+              sec?.musicCarouselShelfRenderer?.contents ||
+              sec?.gridRenderer?.items ||
+              [];
+            for (const item of items) {
+              parseRawRenderer(item);
+            }
+          } catch {}
+        }
+      };
+
+      let primaryFailed = false;
+      try {
+        const res = await yt.music.search(q, normalizedFilter !== 'all' ? { type: normalizedFilter } : undefined);
+        consumeParsedSearch(res);
+      } catch {
+        primaryFailed = true;
+      }
+
+      if (primaryFailed) {
+        if (normalizedFilter === 'all') {
+          for (const subFilter of ['song', 'album', 'playlist', 'artist']) {
+            try {
+              const subRes = await yt.music.search(q, { type: subFilter });
+              consumeParsedSearch(subRes);
+            } catch {}
+          }
+        }
+        const totalFound = songs.length + albums.length + playlists.length + artists.length;
+        if (totalFound === 0) {
+          await rawFallbackSearch();
         }
       }
 

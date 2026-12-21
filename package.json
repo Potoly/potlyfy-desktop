@@ -1,6 +1,6 @@
 {
   "name": "potlyfy-native",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Potlyfy Native Desktop — Ultrafast Electron + React YouTube Music client with One UI + Liquid Glass",
   "author": "Potoly",
   "main": "electron/main.mjs",

@@ -255,6 +255,72 @@ describe('PotlyfyBackend', () => {
     expect(ytMock.music.search).toHaveBeenLastCalledWith('daft punk', { type: 'artist' });
   });
 
+  it('search falls back safely when yt.music.search throws undefined reading url', async () => {
+    const backend = new PotlyfyBackend(cache, async () => cookieStr);
+    ytMock.music.search.mockRejectedValue(new TypeError("Cannot read properties of undefined (reading 'url')"));
+    ytMock.actions.execute.mockResolvedValue({
+      data: {
+        contents: {
+          tabbedSearchResultsRenderer: {
+            tabs: [
+              {
+                tabRenderer: {
+                  content: {
+                    sectionListRenderer: {
+                      contents: [
+                        {
+                          musicCardShelfRenderer: {
+                            title: { runs: [{ text: 'Djavan', navigationEndpoint: { browseEndpoint: { browseId: 'UCdjavan123', browseEndpointContextSupportedConfigs: { browseEndpointContextMusicConfig: { pageType: 'MUSIC_PAGE_TYPE_ARTIST' } } } } }] },
+                            subtitle: { runs: [{ text: 'Artista' }] },
+                            thumbnail: { musicThumbnailRenderer: { thumbnail: { thumbnails: [undefined, { url: 'https://img/djavan.jpg', width: 544 }] } } },
+                            contents: []
+                          }
+                        },
+                        {
+                          musicShelfRenderer: {
+                            contents: [
+                              {
+                                musicResponsiveListItemRenderer: {
+                                  playlistItemData: { videoId: 'mpb_song_1' },
+                                  flexColumns: [
+                                    { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Samurai' }] } } },
+                                    { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Djavan • 4:48' }] } } }
+                                  ],
+                                  thumbnail: { musicThumbnailRenderer: { thumbnail: { thumbnails: [undefined, { url: 'https://img/samurai.jpg', width: 120 }] } } }
+                                }
+                              },
+                              {
+                                musicTwoRowItemRenderer: {
+                                  title: { runs: [{ text: 'Luz' }] },
+                                  subtitle: { runs: [{ text: 'Álbum • Djavan' }] },
+                                  thumbnailRenderer: { musicThumbnailRenderer: { thumbnail: { thumbnails: [undefined] } } },
+                                  navigationEndpoint: { browseEndpoint: { browseId: 'MPREb_luz', browseEndpointContextSupportedConfigs: { browseEndpointContextMusicConfig: { pageType: 'MUSIC_PAGE_TYPE_ALBUM' } } } }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    });
+
+    const fallbackRes = await backend.search('mpb', 'all');
+    expect(ytMock.actions.execute).toHaveBeenCalledWith('/search', { client: 'YTMUSIC', query: 'mpb' });
+    expect(fallbackRes.data.artists).toHaveLength(1);
+    expect(fallbackRes.data.artists[0].title).toBe('Djavan');
+    expect(fallbackRes.data.songs).toHaveLength(1);
+    expect(fallbackRes.data.songs[0].videoId).toBe('mpb_song_1');
+    expect(fallbackRes.data.albums).toHaveLength(1);
+    expect(fallbackRes.data.albums[0].browseId).toBe('MPREb_luz');
+  });
+
   it('getSearchSuggestions handles blank and deduplicates suggestions', async () => {
     const backend = new PotlyfyBackend(cache, async () => cookieStr);
     expect(await backend.getSearchSuggestions('   ')).toEqual({ suggestions: [] });

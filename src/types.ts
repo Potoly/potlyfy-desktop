@@ -222,9 +222,10 @@ export interface PotlyfyAPI {
     error?: string;
   }>;
   createPlaylist?: (title: string, videoIds?: string[], desc?: string) => Promise<{ ok: boolean; playlistId?: string; browseId?: string; error?: string }>;
-  spotifyStatus?: () => Promise<{ connected: boolean; clientId: string; redirectUri: string; profile: { id: string; name: string; avatar: string } | null }>;
+  spotifyStatus?: () => Promise<{ connected: boolean; clientId: string; redirectUri: string; authMode?: string; profile: { id: string; name: string; avatar: string } | null }>;
   spotifySetClientId?: (id: string) => Promise<{ ok: boolean; clientId: string }>;
   spotifyConnect?: () => Promise<{ ok: boolean; profile?: { id: string; name: string; avatar: string } | null; error?: string }>;
+  spotifyConnectPkce?: () => Promise<{ ok: boolean; profile?: { id: string; name: string; avatar: string } | null; error?: string }>;
   spotifyDisconnect?: () => Promise<{ ok: boolean }>;
   spotifyPlaylists?: () => Promise<{ ok: boolean; playlists?: { id: string; name: string; tracksTotal: number; cover: string; url: string }[]; error?: string }>;
   spotifyImportById?: (id: string, name: string) => Promise<{ ok: boolean; title?: string; totalSpotify?: number; tracks?: Track[]; error?: string }>;

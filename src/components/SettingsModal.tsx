@@ -161,6 +161,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [spPlaylists, setSpPlaylists] = useState<{ id: string; name: string; tracksTotal: number; cover: string }[]>([]);
   const [spLoading, setSpLoading] = useState(false);
   const [spConnecting, setSpConnecting] = useState(false);
+  const [spClientId, setSpClientId] = useState('');
+  const [spRedirectUri, setSpRedirectUri] = useState('http://127.0.0.1:43821/spotify/callback');
   const [updateStatus, setUpdateStatus] = useState<string>('');
   const [updateUrl, setUpdateUrl] = useState<string>('');
   const [updateInstallerUrl, setUpdateInstallerUrl] = useState<string>('');
@@ -180,6 +182,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (!st) return;
       setSpConnected(Boolean(st.connected));
       setSpProfile(st.profile ? { name: st.profile.name, avatar: st.profile.avatar } : null);
+      if (typeof st.clientId === 'string') setSpClientId(st.clientId);
+      if (st.redirectUri) setSpRedirectUri(st.redirectUri);
       if (st.connected) {
         setSpLoading(true);
         window.potlyfy.spotifyPlaylists?.().then(res => {
@@ -279,6 +283,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const s = getStrings(settings.language);
+  const isPt = settings.language === 'pt';
+
+  const mergeSpotifySeeds = (videoIds: string[]) => {
+    const existing = (() => {
+      try {
+        return JSON.parse(localStorage.getItem('potlyfy.native.spotifySeeds.v1') || '[]');
+      } catch {
+        return [];
+      }
+    })();
+    const merged = Array.from(
+      new Set([...videoIds, ...(Array.isArray(existing) ? existing : [])])
+    ).slice(0, 30);
+    try {
+      localStorage.setItem('potlyfy.native.spotifySeeds.v1', JSON.stringify(merged));
+      window.dispatchEvent(new CustomEvent('potlyfy:spotify-seeds-updated'));
+    } catch {}
+  };
+
+  const finishSpotifyConnect = async (profile?: { name: string; avatar: string } | null) => {
+    setSpConnected(true);
+    setSpProfile(profile ? { name: profile.name, avatar: profile.avatar } : null);
+    setSpLoading(true);
+    try {
+      const pls = await window.potlyfy.spotifyPlaylists?.();
+      if (pls?.ok && pls.playlists) setSpPlaylists(pls.playlists);
+      else if (pls?.error) setSpotifyMsg(pls.error);
+      const top = await window.potlyfy.spotifyTopSeeds?.();
+      if (top?.ok && top.tracks?.length) {
+        mergeSpotifySeeds(top.tracks.map(t => t.videoId));
+      }
+      if (pls?.ok !== false) {
+        setSpotifyMsg(
+          isPt
+            ? 'Spotify conectado e recomendações atualizadas!'
+            : 'Spotify connected & recommendations updated!'
+        );
+      }
+    } finally {
+      setSpLoading(false);
+    }
+  };
+
   const tabs: { id: SettingsTabId; label: string; icon: React.ReactNode }[] = [
     { id: 'library', label: s.tabLibrary, icon: <Library size={15} /> },
     { id: 'appearance', label: s.tabAppearance, icon: <SlidersHorizontal size={15} /> },
@@ -831,7 +878,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 {dupMessage && <p className="settings-feedback">{dupMessage}</p>}
 
-                <h3>{settings.language === 'pt' ? 'Conectar conta do Spotify' : 'Connect Spotify Account'}</h3>
+                <h3>{isPt ? 'Conectar conta do Spotify' : 'Connect Spotify Account'}</h3>
                 <div className="account-card" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
                   {spConnected ? (
                     <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
@@ -842,7 +889,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       )}
                       <div className="account-card-info">
                         <strong>{spProfile?.name || 'Spotify'}</strong>
-                        <span>{settings.language === 'pt' ? 'Conta Spotify conectada' : 'Spotify account connected'}</span>
+                        <span>{isPt ? 'Conta Spotify conectada' : 'Spotify account connected'}</span>
                       </div>
                       <button
                         type="button"
@@ -859,13 +906,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           }
                         }}
                       >
-                        {settings.language === 'pt' ? 'Desconectar' : 'Disconnect'}
+                        {isPt ? 'Desconectar' : 'Disconnect'}
                       </button>
                     </div>
                   ) : (
                     <>
                       <p className="settings-muted" style={{ margin: 0 }}>
-                        {settings.language === 'pt'
+                        {isPt
                           ? 'Entre na sua conta do Spotify para importar suas playlists (públicas e privadas) e alimentar suas recomendações.'
                           : 'Sign in with your Spotify account to import your playlists (public & private) and feed your recommendations.'}
                       </p>
@@ -881,40 +928,103 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             try {
                               const res = await window.potlyfy.spotifyConnect?.();
                               if (!res?.ok) {
-                                setSpotifyMsg(res?.error || (settings.language === 'pt' ? 'Não foi possível conectar ao Spotify.' : 'Could not connect Spotify.'));
+                                setSpotifyMsg(
+                                  res?.error ||
+                                    (isPt
+                                      ? 'Não foi possível conectar ao Spotify.'
+                                      : 'Could not connect Spotify.')
+                                );
                                 return;
                               }
-                              setSpConnected(true);
-                              setSpProfile(res.profile ? { name: res.profile.name, avatar: res.profile.avatar } : null);
-                              setSpLoading(true);
-                              try {
-                                const pls = await window.potlyfy.spotifyPlaylists?.();
-                                if (pls?.ok && pls.playlists) setSpPlaylists(pls.playlists);
-                                else if (pls?.error) setSpotifyMsg(pls.error);
-                                const top = await window.potlyfy.spotifyTopSeeds?.();
-                                if (top?.ok && top.tracks?.length) {
-                                  const ex = (() => { try { return JSON.parse(localStorage.getItem('potlyfy.native.spotifySeeds.v1') || '[]'); } catch { return []; } })();
-                                  const merged = Array.from(new Set([...top.tracks.map(t => t.videoId), ...(Array.isArray(ex) ? ex : [])])).slice(0, 30);
-                                  try { localStorage.setItem('potlyfy.native.spotifySeeds.v1', JSON.stringify(merged)); window.dispatchEvent(new CustomEvent('potlyfy:spotify-seeds-updated')); } catch {}
-                                }
-                                if (pls?.ok !== false) {
-                                  setSpotifyMsg(settings.language === 'pt' ? 'Spotify conectado e recomendações atualizadas!' : 'Spotify connected & recommendations updated!');
-                                }
-                              } finally {
-                                setSpLoading(false);
-                              }
+                              await finishSpotifyConnect(res.profile);
                             } catch (err) {
-                              setSpotifyMsg(String((err as Error)?.message || err));
+                              setSpotifyMsg(
+                                String(
+                                  (err as Error)?.message ||
+                                    err ||
+                                    (isPt
+                                      ? 'Não foi possível conectar ao Spotify.'
+                                      : 'Could not connect Spotify.')
+                                )
+                              );
                             } finally {
                               setSpConnecting(false);
                             }
                           }}
                         >
                           {spConnecting
-                            ? (settings.language === 'pt' ? 'Conectando...' : 'Connecting...')
-                            : (settings.language === 'pt' ? 'Conectar Spotify' : 'Connect Spotify')}
+                            ? (isPt ? 'Conectando...' : 'Connecting...')
+                            : (isPt ? 'Conectar Spotify' : 'Connect Spotify')}
                         </button>
                       </div>
+                      <details style={{ marginTop: 4 }}>
+                        <summary
+                          className="settings-muted"
+                          style={{ cursor: 'pointer', fontSize: 12, userSelect: 'none' }}
+                        >
+                          {isPt
+                            ? 'Avançado: Conectar com Client ID (OAuth PKCE)'
+                            : 'Advanced: Connect with Client ID (OAuth PKCE)'}
+                        </summary>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
+                          <p className="settings-muted" style={{ margin: 0, fontSize: 12 }}>
+                            {isPt
+                              ? `Adicione este Redirect URI no seu app do Spotify Developer Dashboard: ${spRedirectUri || 'http://127.0.0.1:43821/spotify/callback'}`
+                              : `Add this Redirect URI in your Spotify Developer Dashboard app: ${spRedirectUri || 'http://127.0.0.1:43821/spotify/callback'}`}
+                          </p>
+                          <div className="settings-inline-actions" style={{ gap: 8 }}>
+                            <input
+                              type="text"
+                              className="settings-select"
+                              style={{ flex: 1, minWidth: 180 }}
+                              aria-label="Spotify Client ID"
+                              placeholder="Spotify Client ID"
+                              value={spClientId}
+                              onChange={e => setSpClientId(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="pill-btn compact"
+                              disabled={!spClientId.trim() || spConnecting}
+                              onClick={async () => {
+                                setSpotifyMsg('');
+                                setSpConnecting(true);
+                                try {
+                                  const trimmedId = spClientId.trim();
+                                  await window.potlyfy.spotifySetClientId?.(trimmedId);
+                                  const res = await window.potlyfy.spotifyConnectPkce?.();
+                                  if (!res?.ok) {
+                                    setSpotifyMsg(
+                                      res?.error ||
+                                        (isPt
+                                          ? 'Não foi possível conectar via PKCE.'
+                                          : 'Could not connect via PKCE.')
+                                    );
+                                    return;
+                                  }
+                                  await finishSpotifyConnect(res.profile);
+                                } catch (err) {
+                                  setSpotifyMsg(
+                                    String(
+                                      (err as Error)?.message ||
+                                        err ||
+                                        (isPt
+                                          ? 'Não foi possível conectar via PKCE.'
+                                          : 'Could not connect via PKCE.')
+                                    )
+                                  );
+                                } finally {
+                                  setSpConnecting(false);
+                                }
+                              }}
+                            >
+                              {spConnecting
+                                ? (isPt ? 'Conectando...' : 'Connecting...')
+                                : (isPt ? 'Conectar via PKCE' : 'Connect via PKCE')}
+                            </button>
+                          </div>
+                        </div>
+                      </details>
                     </>
                   )}
                 </div>
@@ -922,7 +1032,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {spConnected && (
                   <div className="settings-history-list" style={{ maxHeight: 210, overflowY: 'auto' }}>
                     {spLoading ? (
-                      <p className="settings-muted">{settings.language === 'pt' ? 'Carregando playlists do Spotify...' : 'Loading Spotify playlists...'}</p>
+                      <p className="settings-muted">{isPt ? 'Carregando playlists do Spotify...' : 'Loading Spotify playlists...'}</p>
                     ) : spPlaylists.map(pl => (
                       <div key={`sp-${pl.id}`} className="settings-history-row">
                         {pl.cover ? (
@@ -932,7 +1042,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         )}
                         <div className="settings-history-meta">
                           <strong>{pl.name}</strong>
-                          <span>{pl.tracksTotal} {settings.language === 'pt' ? 'faixas' : 'tracks'}</span>
+                          <span>{pl.tracksTotal} {isPt ? 'faixas' : 'tracks'}</span>
                         </div>
                         <button
                           type="button"
@@ -940,29 +1050,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           disabled={spotifyImporting}
                           onClick={async () => {
                             setSpotifyImporting(true);
-                            setSpotifyMsg(settings.language === 'pt' ? `Importando "${pl.name}"...` : `Importing "${pl.name}"...`);
+                            setSpotifyMsg(isPt ? `Importando "${pl.name}"...` : `Importing "${pl.name}"...`);
                             try {
                               const res = await window.potlyfy.spotifyImportById?.(pl.id, pl.name);
                               if (!res?.ok || !res.tracks?.length) {
-                                setSpotifyMsg(res?.error || 'No matching tracks found.');
+                                setSpotifyMsg(
+                                  res?.error ||
+                                    (isPt ? 'Nenhuma faixa correspondente encontrada.' : 'No matching tracks found.')
+                                );
                                 return;
                               }
-                              const ex = (() => { try { return JSON.parse(localStorage.getItem('potlyfy.native.spotifySeeds.v1') || '[]'); } catch { return []; } })();
-                              const merged = Array.from(new Set([...res.tracks.map(t => t.videoId), ...(Array.isArray(ex) ? ex : [])])).slice(0, 30);
-                              try { localStorage.setItem('potlyfy.native.spotifySeeds.v1', JSON.stringify(merged)); window.dispatchEvent(new CustomEvent('potlyfy:spotify-seeds-updated')); } catch {}
+                              mergeSpotifySeeds(res.tracks.map(t => t.videoId));
                               let savedOk = false;
                               if (account.loggedIn) {
-                                const created = await window.potlyfy.createPlaylist?.(res.title || pl.name, res.tracks.map(t => t.videoId), 'Imported from Spotify via Potlyfy');
-                                if (created?.ok) {
+                                const created = await window.potlyfy.createPlaylist?.(
+                                  res.title || pl.name,
+                                  res.tracks.map(t => t.videoId),
+                                  'Imported from Spotify via Potlyfy'
+                                );
+                                if (created?.ok === true) {
                                   savedOk = true;
                                   onRefreshLibrary();
                                 } else {
-                                  setSpotifyMsg(created?.error || (settings.language === 'pt' ? 'Falha ao salvar playlist no YouTube Music.' : 'Failed to save playlist to YouTube Music.'));
+                                  setSpotifyMsg(
+                                    created?.error ||
+                                      (isPt
+                                        ? 'Falha ao salvar playlist no YouTube Music.'
+                                        : 'Failed to save playlist to YouTube Music.')
+                                  );
                                   return;
                                 }
                               }
                               setSpotifyMsg(
-                                settings.language === 'pt'
+                                isPt
                                   ? `"${pl.name}": ${res.tracks.length}/${res.totalSpotify} faixas importadas${savedOk ? ' e salvas no YouTube Music!' : '!'}`
                                   : `"${pl.name}": ${res.tracks.length}/${res.totalSpotify} tracks imported${savedOk ? ' & saved to YouTube Music!' : '!'}`
                               );
@@ -973,16 +1093,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             }
                           }}
                         >
-                          {settings.language === 'pt' ? 'Importar' : 'Import'}
+                          {isPt ? 'Importar' : 'Import'}
                         </button>
                       </div>
                     ))}
                   </div>
                 )}
 
-                <h3>{settings.language === 'pt' ? 'Importar por link público do Spotify' : 'Import Public Spotify Playlist URL'}</h3>
+                <h3>{isPt ? 'Importar por link público do Spotify' : 'Import Public Spotify Playlist URL'}</h3>
                 <p className="settings-muted">
-                  {settings.language === 'pt'
+                  {isPt
                     ? 'Cole o link de uma playlist pública do Spotify para tocar aqui e alimentar suas recomendações.'
                     : 'Paste a public Spotify playlist link to play it here and feed your recommendations.'}
                 </p>
@@ -1005,24 +1125,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       try {
                         const res = await window.potlyfy.importSpotifyPlaylist?.(spotifyUrl.trim());
                         if (!res?.ok || !res.tracks?.length) {
-                          setSpotifyMsg(res?.error || (settings.language === 'pt' ? 'Nenhuma faixa encontrada.' : 'No tracks found.'));
+                          setSpotifyMsg(res?.error || (isPt ? 'Nenhuma faixa encontrada.' : 'No tracks found.'));
                         } else {
-                          const existing = (() => {
-                            try { return JSON.parse(localStorage.getItem('potlyfy.native.spotifySeeds.v1') || '[]'); }
-                            catch { return []; }
-                          })();
-                          const nextSeeds = Array.from(new Set([...res.tracks.map(t => t.videoId), ...(Array.isArray(existing) ? existing : [])])).slice(0, 30);
-                          try { localStorage.setItem('potlyfy.native.spotifySeeds.v1', JSON.stringify(nextSeeds)); window.dispatchEvent(new CustomEvent('potlyfy:spotify-seeds-updated')); } catch {}
+                          mergeSpotifySeeds(res.tracks.map(t => t.videoId));
                           let savedOk = false;
                           if (account.loggedIn) {
-                            const created = await window.potlyfy.createPlaylist?.(res.title || 'Spotify Playlist', res.tracks.map(t => t.videoId), 'Imported from Spotify via Potlyfy');
-                            if (created?.ok) {
+                            const created = await window.potlyfy.createPlaylist?.(
+                              res.title || 'Spotify Playlist',
+                              res.tracks.map(t => t.videoId),
+                              'Imported from Spotify via Potlyfy'
+                            );
+                            if (created?.ok === true) {
                               savedOk = true;
                               onRefreshLibrary();
                             }
                           }
                           setSpotifyMsg(
-                            settings.language === 'pt'
+                            isPt
                               ? `Importada "${res.title}": ${res.tracks.length}/${res.totalSpotify} faixas ${savedOk ? 'salvas no YouTube Music ' : ''}e adicionadas às recomendações!`
                               : `Imported "${res.title}": ${res.tracks.length}/${res.totalSpotify} tracks ${savedOk ? 'saved to YouTube Music ' : ''}& added to recommendations!`
                           );
@@ -1037,8 +1156,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }}
                   >
                     {spotifyImporting
-                      ? (settings.language === 'pt' ? 'Importando...' : 'Importing...')
-                      : (settings.language === 'pt' ? 'Importar' : 'Import')}
+                      ? (isPt ? 'Importando...' : 'Importing...')
+                      : (isPt ? 'Importar' : 'Import')}
                   </button>
                 </div>
                 {spotifyMsg && <p className="settings-feedback">{spotifyMsg}</p>}
@@ -1090,7 +1209,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="diag-grid">
                   <div className="diag-card">
                     <span>{s.version}</span>
-                    <strong>Potlyfy Native 2.1.0</strong>
+                    <strong>Potlyfy Native 2.1.1</strong>
                   </div>
                   <div className="diag-card">
                     <span>{s.lastResponse}</span>

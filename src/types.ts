@@ -204,7 +204,11 @@ export interface PotlyfyAPI {
     latestVersion: string;
     hasUpdate: boolean;
     url: string;
+    installerUrl?: string;
+    sizeBytes?: number;
   }>;
+  installUpdate?: (installerUrl: string) => Promise<{ ok: boolean; error?: string }>;
+  onUpdateProgress?: (cb: (payload: { stage: 'downloading' | 'installing'; received: number; total: number; pct: number }) => void) => () => void;
   openExternal?: (url: string) => Promise<boolean>;
   logEvent?: (level: 'info' | 'warn' | 'error', scope: string, message: string) => Promise<boolean>;
   getDiagReport?: () => Promise<string>;
@@ -217,6 +221,14 @@ export interface PotlyfyAPI {
     tracks?: Track[];
     error?: string;
   }>;
+  createPlaylist?: (title: string, videoIds?: string[], desc?: string) => Promise<{ ok: boolean; playlistId?: string; browseId?: string; error?: string }>;
+  spotifyStatus?: () => Promise<{ connected: boolean; clientId: string; redirectUri: string; profile: { id: string; name: string; avatar: string } | null }>;
+  spotifySetClientId?: (id: string) => Promise<{ ok: boolean; clientId: string }>;
+  spotifyConnect?: () => Promise<{ ok: boolean; profile?: { id: string; name: string; avatar: string } | null; error?: string }>;
+  spotifyDisconnect?: () => Promise<{ ok: boolean }>;
+  spotifyPlaylists?: () => Promise<{ ok: boolean; playlists?: { id: string; name: string; tracksTotal: number; cover: string; url: string }[]; error?: string }>;
+  spotifyImportById?: (id: string, name: string) => Promise<{ ok: boolean; title?: string; totalSpotify?: number; tracks?: Track[]; error?: string }>;
+  spotifyTopSeeds?: () => Promise<{ ok: boolean; tracks: Track[] }>;
   fetchArtDataUrl: (url: string) => Promise<string | null>;
   clearCache: () => Promise<boolean>;
 }

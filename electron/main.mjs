@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain, nativeImage, net, session, shell } from 'electron';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -7,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DiskRamCache } from './cache.mjs';
 import { PotlyfyBackend } from './innertube.mjs';
+import { SpotifyClient } from './spotify.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -57,6 +59,7 @@ app.setAppUserModelId('com.potlyfy.native');
 let mainWin = null;
 let backend = null;
 let cache = null;
+let spotify = null;
 
 const streamTokens = new Map(); // token -> { url, client, expiresAt, totalSize, contentType }
 const urlToToken = new Map();
@@ -516,6 +519,7 @@ app.whenReady().then(async () => {
   recordDiag('info', 'app', `Started Potlyfy Native v${app.getVersion?.() || '2.0.0'} on ${process.platform} ${process.arch}`);
   cache = new DiskRamCache(path.join(app.getPath('userData'), 'cache'));
   backend = new PotlyfyBackend(cache, getMusicCookieString);
+  spotify = new SpotifyClient(app.getPath('userData'));
   await ensureStreamProxy().catch(() => {});
 
   ipcMain.handle('potlyfy:auth-status', () => backend.isLoggedIn());
@@ -577,15 +581,106 @@ app.whenReady().then(async () => {
         lat[0] > cur[0] ||
         (lat[0] === cur[0] && lat[1] > cur[1]) ||
         (lat[0] === cur[0] && lat[1] === cur[1] && lat[2] > cur[2]);
+      const assets = Array.isArray(json?.assets) ? json.assets : [];
+      const exeAsset = assets.find(a =>
+        typeof a?.name === 'string' &&
+        /\.exe$/i.test(a.name) &&
+        typeof a?.browser_download_url === 'string'
+      );
       return {
         ok: true,
         currentVersion,
         latestVersion: latestTag || currentVersion,
         hasUpdate,
-        url: String(json?.html_url || 'https://github.com/Potoly/potlyfy-desktop/releases/latest')
+        url: String(json?.html_url || 'https://github.com/Potoly/potlyfy-desktop/releases/latest'),
+        installerUrl: exeAsset ? String(exeAsset.browser_download_url) : '',
+        sizeBytes: Number(exeAsset?.size) || 0
       };
     } catch {
-      return { ok: false, currentVersion, latestVersion: currentVersion, hasUpdate: false, url: '' };
+      return { ok: false, currentVersion, latestVersion: currentVersion, hasUpdate: false, url: '', installerUrl: '', sizeBytes: 0 };
+    }
+  });
+  ipcMain.handle('potlyfy:install-update', async (_, rawInstallerUrl) => {
+    const urlStr = String(rawInstallerUrl || '');
+    let parsed;
+    try {
+      parsed = new URL(urlStr);
+    } catch {
+      return { ok: false, error: 'Invalid update URL.' };
+    }
+    const allowedHost =
+      parsed.protocol === 'https:' &&
+      ((parsed.hostname === 'github.com' &&
+        parsed.pathname.startsWith('/Potoly/potlyfy-desktop/releases/download/')) ||
+        parsed.hostname === 'objects.githubusercontent.com');
+    if (!allowedHost || !/\.exe$/i.test(parsed.pathname)) {
+      return { ok: false, error: 'Update URL is not a trusted Potlyfy installer.' };
+    }
+
+    const emitProgress = (payload) => {
+      try {
+        if (mainWin && !mainWin.isDestroyed()) {
+          mainWin.webContents.send('potlyfy:update-progress', payload);
+        }
+      } catch {}
+    };
+
+    const destPath = path.join(os.tmpdir(), 'Potlyfy-Setup-Update.exe');
+    let outStream = null;
+    try {
+      recordDiag('info', 'updater', `Downloading update from ${parsed.hostname}${parsed.pathname}`);
+      const res = await fetch(parsed.href, {
+        headers: { 'User-Agent': 'PotlyfyNative/' + (app.getVersion?.() || '2.0.0') },
+        redirect: 'follow'
+      });
+      if (!res.ok || !res.body) {
+        return { ok: false, error: `Download failed (HTTP ${res.status}).` };
+      }
+      const total = Number(res.headers.get('content-length')) || 0;
+      let received = 0;
+      outStream = fs.createWriteStream(destPath);
+      const reader = res.body.getReader();
+      let lastEmit = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          received += value.byteLength;
+          outStream.write(Buffer.from(value));
+          const now = Date.now();
+          if (now - lastEmit >= 120 || (total > 0 && received >= total)) {
+            lastEmit = now;
+            const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
+            emitProgress({ stage: 'downloading', received, total, pct });
+          }
+        }
+      }
+      await new Promise((resolve, reject) => {
+        outStream.end(() => resolve());
+        outStream.on('error', reject);
+      });
+      outStream = null;
+
+      const stat = fs.statSync(destPath);
+      if (stat.size < 1_000_000) {
+        return { ok: false, error: 'Downloaded installer is incomplete.' };
+      }
+
+      emitProgress({ stage: 'installing', received: stat.size, total: stat.size, pct: 100 });
+      recordDiag('info', 'updater', `Launching silent updater (${stat.size} bytes)`);
+      const child = spawn(destPath, ['/S', '--updated'], {
+        detached: true,
+        stdio: 'ignore'
+      });
+      child.unref();
+      setTimeout(() => app.quit(), 450);
+      return { ok: true };
+    } catch (err) {
+      if (outStream) {
+        try { outStream.destroy(); } catch {}
+      }
+      recordDiag('error', 'updater', `Update failed: ${err?.message || err}`);
+      return { ok: false, error: err?.message || 'Failed to install update.' };
     }
   });
   ipcMain.handle('potlyfy:open-external', (_, rawUrl) => {
@@ -621,6 +716,57 @@ app.whenReady().then(async () => {
     return true;
   });
   ipcMain.handle('potlyfy:import-spotify', (_, rawUrl) => backend.importSpotifyPlaylist(String(rawUrl || '')));
+  ipcMain.handle('potlyfy:create-playlist', (_, title, videoIds, desc) =>
+    backend.createPlaylist(String(title || ''), Array.isArray(videoIds) ? videoIds : [], String(desc || ''))
+  );
+  ipcMain.handle('potlyfy:spotify-status', () => spotify.getStatus());
+  ipcMain.handle('potlyfy:spotify-set-client-id', (_, id) => spotify.setClientId(String(id || '')));
+  ipcMain.handle('potlyfy:spotify-connect', () => spotify.connect(mainWin));
+  ipcMain.handle('potlyfy:spotify-disconnect', () => spotify.disconnect());
+  ipcMain.handle('potlyfy:spotify-playlists', async () => {
+    try { return { ok: true, playlists: await spotify.getPlaylists() }; }
+    catch (e) { return { ok: false, error: e?.message || 'Error loading Spotify playlists.' }; }
+  });
+  ipcMain.handle('potlyfy:spotify-import-by-id', async (_, playlistId, name) => {
+    try {
+      const tracksRaw = await spotify.getPlaylistTracks(String(playlistId || ''));
+      const matched = [];
+      const seen = new Set();
+      for (const item of tracksRaw.slice(0, 60)) {
+        try {
+          const sr = await backend.search(`${item.title} ${item.artist}`.trim(), 'song');
+          const first = sr?.data?.songs?.[0];
+          if (first && first.videoId && !seen.has(first.videoId)) {
+            seen.add(first.videoId);
+            matched.push(first);
+          }
+        } catch {}
+      }
+      return { ok: true, title: String(name || 'Spotify Playlist'), totalSpotify: tracksRaw.length, tracks: matched };
+    } catch (e) {
+      return { ok: false, error: e?.message || 'Error importing Spotify playlist.' };
+    }
+  });
+  ipcMain.handle('potlyfy:spotify-top-seeds', async () => {
+    try {
+      const top = await spotify.getTopTracks();
+      const matched = [];
+      const seen = new Set();
+      for (const item of top.slice(0, 6)) {
+        try {
+          const sr = await backend.search(`${item.title} ${item.artist}`.trim(), 'song');
+          const first = sr?.data?.songs?.[0];
+          if (first && first.videoId && !seen.has(first.videoId)) {
+            seen.add(first.videoId);
+            matched.push(first);
+          }
+        } catch {}
+      }
+      return { ok: true, tracks: matched };
+    } catch (e) {
+      return { ok: false, tracks: [] };
+    }
+  });
   ipcMain.handle('potlyfy:clear-cache', async () => {
     clearStreamTokens();
     await cache.clear();

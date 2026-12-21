@@ -122,6 +122,8 @@ export function App() {
   const [playlists, setPlaylists] = useState<SidebarPlaylist[]>([]);
   const [libraryData, setLibraryData] = useState<LibraryData | null>(null);
   const [homeArtists, setHomeArtists] = useState<CardItem[]>([]);
+  const [forYouTracks, setForYouTracks] = useState<Track[]>([]);
+  const [spotifySeedsVersion, setSpotifySeedsVersion] = useState(0);
   const [playlistSuggestions, setPlaylistSuggestions] = useState<Track[]>([]);
   const [loadingPlSuggestions, setLoadingPlSuggestions] = useState(false);
   const [editPlOpen, setEditPlOpen] = useState(false);
@@ -185,7 +187,7 @@ export function App() {
   });
 
   const [appearanceOpen, setAppearanceOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTabId>('appearance');
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>('library');
   const [appearance, setAppearance] = useState<AppearanceSettings>(() => {
     try {
       return { ...DEFAULT_APPEARANCE, ...JSON.parse(localStorage.getItem(APPEARANCE_KEY) || '{}') };
@@ -300,6 +302,7 @@ export function App() {
 
   const trackerRef = useRef(createRequestTracker());
   const muxedRetryVideoIdRef = useRef<string | null>(null);
+  const pendingSeekCleanupRef = useRef<(() => void) | null>(null);
   const queueEpochRef = useRef(0);
   const scrollPositionsRef = useRef<Record<string, number>>({});
   const unplayedShuffleRef = useRef<number[]>([]);
@@ -528,6 +531,54 @@ export function App() {
     }
     if (fromHome.length) setHomeArtists(fromHome.slice(0, 12));
   }, [libraryData, shelves]);
+
+  // Listen for Spotify seed updates from SettingsModal
+  useEffect(() => {
+    const onSeedsUpdated = () => setSpotifySeedsVersion(v => v + 1);
+    window.addEventListener('potlyfy:spotify-seeds-updated', onSeedsUpdated);
+    return () => window.removeEventListener('potlyfy:spotify-seeds-updated', onSeedsUpdated);
+  }, []);
+
+  // Build personalized "Recommended for you" shelf from Spotify seeds, history, and likes
+  useEffect(() => {
+    let spotifySeeds: string[] = [];
+    try {
+      const raw = JSON.parse(localStorage.getItem('potlyfy.native.spotifySeeds.v1') || '[]');
+      if (Array.isArray(raw)) spotifySeeds = raw.filter(id => typeof id === 'string' && id.length > 0);
+    } catch {}
+    const historySeeds = history.slice(0, 6).map(h => h.track?.videoId).filter(Boolean) as string[];
+    const likedSeeds = Array.from(likedIds).slice(0, 4);
+    const seedCandidates = Array.from(new Set([...spotifySeeds.slice(0, 4), ...historySeeds, ...likedSeeds]));
+    const pickedSeeds = seedCandidates.slice(0, 2);
+    if (!pickedSeeds.length) {
+      setForYouTracks([]);
+      return;
+    }
+    const seedSet = new Set(seedCandidates);
+    let cancelled = false;
+    Promise.allSettled(pickedSeeds.map(id => window.potlyfy.getRelated(id)))
+      .then(results => {
+        if (cancelled) return;
+        const seen = new Set<string>();
+        const merged: Track[] = [];
+        for (const r of results) {
+          if (r.status !== 'fulfilled') continue;
+          const tracks = r.value?.data?.tracks || [];
+          for (const track of tracks) {
+            if (!track?.videoId || seen.has(track.videoId) || seedSet.has(track.videoId)) continue;
+            seen.add(track.videoId);
+            merged.push(track);
+            if (merged.length >= 16) break;
+          }
+          if (merged.length >= 16) break;
+        }
+        setForYouTracks(merged);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [spotifySeedsVersion, history.length, likedIds.size]);
 
   // Fetch suggested songs at the bottom of a playlist
   useEffect(() => {
@@ -1127,19 +1178,28 @@ export function App() {
   ]);
 
   const stopAndClearMedia = useCallback(() => {
+    if (pendingSeekCleanupRef.current) {
+      pendingSeekCleanupRef.current();
+      pendingSeekCleanupRef.current = null;
+    }
     streamUrlsRef.current = null;
+    currentTimeRef.current = 0;
     if (audioRef.current) {
       audioRef.current.pause();
+      try { audioRef.current.currentTime = 0; } catch {}
       audioRef.current.removeAttribute('src');
     }
     if (videoRef.current) {
       videoRef.current.pause();
+      try { videoRef.current.currentTime = 0; } catch {}
       videoRef.current.removeAttribute('src');
     }
     if (fallbackVideoRef.current) {
       fallbackVideoRef.current.pause();
+      try { fallbackVideoRef.current.currentTime = 0; } catch {}
       fallbackVideoRef.current.removeAttribute('src');
     }
+    setCurrentTime(0);
     setStreamUrls(null);
     setPlaying(false);
   }, []);
@@ -1511,11 +1571,20 @@ export function App() {
             setStreamUrls({ audioUrl: fresh.audioUrl, videoUrl: fresh.videoUrl });
             setPlaying(true);
             if (resumeTime > 0 && audioRef.current) {
+              if (pendingSeekCleanupRef.current) {
+                pendingSeekCleanupRef.current();
+                pendingSeekCleanupRef.current = null;
+              }
               const a = audioRef.current;
               const seekOnce = () => {
+                pendingSeekCleanupRef.current = null;
+                if (currentTrackVideoIdRef.current !== vid) return;
                 try { a.currentTime = resumeTime; } catch {}
               };
               a.addEventListener('loadedmetadata', seekOnce, { once: true });
+              pendingSeekCleanupRef.current = () => {
+                a.removeEventListener('loadedmetadata', seekOnce);
+              };
             }
           })
           .catch(() => {
@@ -3055,7 +3124,7 @@ export function App() {
             type="button"
             className="icon-btn topbar-gear-btn"
             onClick={() => {
-              setSettingsTab('appearance');
+              setSettingsTab('library');
               setAppearanceOpen(true);
             }}
             title="Configurações (Ctrl+Shift+P para Aparência)"
@@ -3494,6 +3563,27 @@ export function App() {
                 </section>
               )}
 
+              {forYouTracks.length > 0 && (
+                <section className="shelf for-you-shelf">
+                  <h2>{tr.recommendedForYou}</h2>
+                  <div className="card-row">
+                    {forYouTracks.map(track =>
+                      renderCard(
+                        {
+                          id: track.videoId,
+                          type: 'song',
+                          title: track.title,
+                          subtitle: track.artists,
+                          cover: track.cover,
+                          videoId: track.videoId
+                        },
+                        'foryou-home-'
+                      )
+                    )}
+                  </div>
+                </section>
+              )}
+
               {shelves.map((shelf, idx) => (
                 <section className="shelf" key={`${shelf.title}-${idx}`}>
                   <h2>{shelf.title}</h2>
@@ -3508,6 +3598,26 @@ export function App() {
           {!loadingPage && view === 'explore' && (
             <>
               {renderErrorBanner(errors.explore, () => openExplore(true))}
+              {forYouTracks.length > 0 && (
+                <section className="shelf for-you-shelf">
+                  <h2>{tr.recommendedForYou}</h2>
+                  <div className="card-row">
+                    {forYouTracks.map(track =>
+                      renderCard(
+                        {
+                          id: track.videoId,
+                          type: 'song',
+                          title: track.title,
+                          subtitle: track.artists,
+                          cover: track.cover,
+                          videoId: track.videoId
+                        },
+                        'foryou-exp-'
+                      )
+                    )}
+                  </div>
+                </section>
+              )}
               {exploreShelves.map((shelf, idx) => (
                 <section className="shelf" key={`${shelf.title}-${idx}`}>
                   <h2>{shelf.title}</h2>

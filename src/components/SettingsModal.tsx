@@ -126,7 +126,7 @@ function formatSleepCountdown(sec: number): string {
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
-  initialTab = 'appearance',
+  initialTab = 'library',
   appearance,
   settings,
   account,
@@ -156,8 +156,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [spotifyUrl, setSpotifyUrl] = useState('');
   const [spotifyImporting, setSpotifyImporting] = useState(false);
   const [spotifyMsg, setSpotifyMsg] = useState('');
+  const [spConnected, setSpConnected] = useState(false);
+  const [spProfile, setSpProfile] = useState<{ name: string; avatar: string } | null>(null);
+  const [spPlaylists, setSpPlaylists] = useState<{ id: string; name: string; tracksTotal: number; cover: string }[]>([]);
+  const [spLoading, setSpLoading] = useState(false);
+  const [spConnecting, setSpConnecting] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string>('');
   const [updateUrl, setUpdateUrl] = useState<string>('');
+  const [updateInstallerUrl, setUpdateInstallerUrl] = useState<string>('');
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
@@ -166,6 +173,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (open) setTab(initialTab);
   }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open || tab !== 'library') return;
+    window.potlyfy.spotifyStatus?.().then(st => {
+      if (!st) return;
+      setSpConnected(Boolean(st.connected));
+      setSpProfile(st.profile ? { name: st.profile.name, avatar: st.profile.avatar } : null);
+      if (st.connected) {
+        setSpLoading(true);
+        window.potlyfy.spotifyPlaylists?.().then(res => {
+          if (res?.ok && res.playlists) setSpPlaylists(res.playlists);
+        }).finally(() => setSpLoading(false));
+      } else {
+        setSpPlaylists([]);
+      }
+    }).catch(() => {});
+  }, [open, tab]);
+
+  useEffect(() => {
+    if (!open || tab !== 'diagnostics') return;
+    const unsub = window.potlyfy.onUpdateProgress?.(p => {
+      if (p.stage === 'installing') {
+        setUpdateStatus(
+          settings.language === 'pt'
+            ? 'Instalando atualização e reiniciando...'
+            : 'Installing update & restarting...'
+        );
+      } else {
+        setUpdateStatus(
+          settings.language === 'pt'
+            ? `Baixando atualização... ${p.pct}%`
+            : `Downloading update... ${p.pct}%`
+        );
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [open, tab, settings.language]);
 
   useEffect(() => {
     if (open) {
@@ -234,10 +280,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const s = getStrings(settings.language);
   const tabs: { id: SettingsTabId; label: string; icon: React.ReactNode }[] = [
+    { id: 'library', label: s.tabLibrary, icon: <Library size={15} /> },
     { id: 'appearance', label: s.tabAppearance, icon: <SlidersHorizontal size={15} /> },
     { id: 'playback', label: s.tabPlayback, icon: <PlayCircle size={15} /> },
     { id: 'history', label: `${s.tabHistory} (${history.length})`, icon: <Clock size={15} /> },
-    { id: 'library', label: s.tabLibrary, icon: <Library size={15} /> },
     { id: 'shortcuts', label: s.tabShortcuts, icon: <Keyboard size={15} /> },
     { id: 'diagnostics', label: s.tabDiagnostics, icon: <Activity size={15} /> }
   ];
@@ -725,7 +771,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {tab === 'library' && (
               <div className="settings-section">
-                <h3>Conta Google</h3>
+                <h3>{s.accountHeading}</h3>
                 <div className="account-card">
                   {account.loggedIn && account.avatar ? (
                     <img src={account.avatar} alt={account.name} className="account-card-avatar" />
@@ -785,7 +831,156 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 {dupMessage && <p className="settings-feedback">{dupMessage}</p>}
 
-                <h3>{settings.language === 'pt' ? 'Importar playlist do Spotify' : 'Import Spotify Playlist'}</h3>
+                <h3>{settings.language === 'pt' ? 'Conectar conta do Spotify' : 'Connect Spotify Account'}</h3>
+                <div className="account-card" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
+                  {spConnected ? (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                      {spProfile?.avatar ? (
+                        <img src={spProfile.avatar} alt={spProfile.name} className="account-card-avatar" />
+                      ) : (
+                        <div className="account-card-avatar placeholder" style={{ background: '#1db954', color: '#0b0b0e' }}>S</div>
+                      )}
+                      <div className="account-card-info">
+                        <strong>{spProfile?.name || 'Spotify'}</strong>
+                        <span>{settings.language === 'pt' ? 'Conta Spotify conectada' : 'Spotify account connected'}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="pill-btn"
+                        onClick={async () => {
+                          try {
+                            await window.potlyfy.spotifyDisconnect?.();
+                            setSpConnected(false);
+                            setSpProfile(null);
+                            setSpPlaylists([]);
+                            setSpotifyMsg('');
+                          } catch (err) {
+                            setSpotifyMsg(String((err as Error)?.message || err));
+                          }
+                        }}
+                      >
+                        {settings.language === 'pt' ? 'Desconectar' : 'Disconnect'}
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <p className="settings-muted" style={{ margin: 0 }}>
+                        {settings.language === 'pt'
+                          ? 'Entre na sua conta do Spotify para importar suas playlists (públicas e privadas) e alimentar suas recomendações.'
+                          : 'Sign in with your Spotify account to import your playlists (public & private) and feed your recommendations.'}
+                      </p>
+                      <div className="settings-inline-actions" style={{ gap: 8 }}>
+                        <button
+                          type="button"
+                          className="pill-btn primary"
+                          style={{ background: '#1db954', color: '#0b0b0e', borderColor: '#1db954' }}
+                          disabled={spConnecting}
+                          onClick={async () => {
+                            setSpotifyMsg('');
+                            setSpConnecting(true);
+                            try {
+                              const res = await window.potlyfy.spotifyConnect?.();
+                              if (!res?.ok) {
+                                setSpotifyMsg(res?.error || (settings.language === 'pt' ? 'Não foi possível conectar ao Spotify.' : 'Could not connect Spotify.'));
+                                return;
+                              }
+                              setSpConnected(true);
+                              setSpProfile(res.profile ? { name: res.profile.name, avatar: res.profile.avatar } : null);
+                              setSpLoading(true);
+                              try {
+                                const pls = await window.potlyfy.spotifyPlaylists?.();
+                                if (pls?.ok && pls.playlists) setSpPlaylists(pls.playlists);
+                                else if (pls?.error) setSpotifyMsg(pls.error);
+                                const top = await window.potlyfy.spotifyTopSeeds?.();
+                                if (top?.ok && top.tracks?.length) {
+                                  const ex = (() => { try { return JSON.parse(localStorage.getItem('potlyfy.native.spotifySeeds.v1') || '[]'); } catch { return []; } })();
+                                  const merged = Array.from(new Set([...top.tracks.map(t => t.videoId), ...(Array.isArray(ex) ? ex : [])])).slice(0, 30);
+                                  try { localStorage.setItem('potlyfy.native.spotifySeeds.v1', JSON.stringify(merged)); window.dispatchEvent(new CustomEvent('potlyfy:spotify-seeds-updated')); } catch {}
+                                }
+                                if (pls?.ok !== false) {
+                                  setSpotifyMsg(settings.language === 'pt' ? 'Spotify conectado e recomendações atualizadas!' : 'Spotify connected & recommendations updated!');
+                                }
+                              } finally {
+                                setSpLoading(false);
+                              }
+                            } catch (err) {
+                              setSpotifyMsg(String((err as Error)?.message || err));
+                            } finally {
+                              setSpConnecting(false);
+                            }
+                          }}
+                        >
+                          {spConnecting
+                            ? (settings.language === 'pt' ? 'Conectando...' : 'Connecting...')
+                            : (settings.language === 'pt' ? 'Conectar Spotify' : 'Connect Spotify')}
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {spConnected && (
+                  <div className="settings-history-list" style={{ maxHeight: 210, overflowY: 'auto' }}>
+                    {spLoading ? (
+                      <p className="settings-muted">{settings.language === 'pt' ? 'Carregando playlists do Spotify...' : 'Loading Spotify playlists...'}</p>
+                    ) : spPlaylists.map(pl => (
+                      <div key={`sp-${pl.id}`} className="settings-history-row">
+                        {pl.cover ? (
+                          <img src={pl.cover} alt="" className="settings-history-cover" />
+                        ) : (
+                          <div className="settings-history-cover" style={{ background: 'rgba(29,185,84,0.2)' }} />
+                        )}
+                        <div className="settings-history-meta">
+                          <strong>{pl.name}</strong>
+                          <span>{pl.tracksTotal} {settings.language === 'pt' ? 'faixas' : 'tracks'}</span>
+                        </div>
+                        <button
+                          type="button"
+                          className="pill-btn compact primary"
+                          disabled={spotifyImporting}
+                          onClick={async () => {
+                            setSpotifyImporting(true);
+                            setSpotifyMsg(settings.language === 'pt' ? `Importando "${pl.name}"...` : `Importing "${pl.name}"...`);
+                            try {
+                              const res = await window.potlyfy.spotifyImportById?.(pl.id, pl.name);
+                              if (!res?.ok || !res.tracks?.length) {
+                                setSpotifyMsg(res?.error || 'No matching tracks found.');
+                                return;
+                              }
+                              const ex = (() => { try { return JSON.parse(localStorage.getItem('potlyfy.native.spotifySeeds.v1') || '[]'); } catch { return []; } })();
+                              const merged = Array.from(new Set([...res.tracks.map(t => t.videoId), ...(Array.isArray(ex) ? ex : [])])).slice(0, 30);
+                              try { localStorage.setItem('potlyfy.native.spotifySeeds.v1', JSON.stringify(merged)); window.dispatchEvent(new CustomEvent('potlyfy:spotify-seeds-updated')); } catch {}
+                              let savedOk = false;
+                              if (account.loggedIn) {
+                                const created = await window.potlyfy.createPlaylist?.(res.title || pl.name, res.tracks.map(t => t.videoId), 'Imported from Spotify via Potlyfy');
+                                if (created?.ok) {
+                                  savedOk = true;
+                                  onRefreshLibrary();
+                                } else {
+                                  setSpotifyMsg(created?.error || (settings.language === 'pt' ? 'Falha ao salvar playlist no YouTube Music.' : 'Failed to save playlist to YouTube Music.'));
+                                  return;
+                                }
+                              }
+                              setSpotifyMsg(
+                                settings.language === 'pt'
+                                  ? `"${pl.name}": ${res.tracks.length}/${res.totalSpotify} faixas importadas${savedOk ? ' e salvas no YouTube Music!' : '!'}`
+                                  : `"${pl.name}": ${res.tracks.length}/${res.totalSpotify} tracks imported${savedOk ? ' & saved to YouTube Music!' : '!'}`
+                              );
+                            } catch (err) {
+                              setSpotifyMsg(String((err as Error)?.message || err));
+                            } finally {
+                              setSpotifyImporting(false);
+                            }
+                          }}
+                        >
+                          {settings.language === 'pt' ? 'Importar' : 'Import'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <h3>{settings.language === 'pt' ? 'Importar por link público do Spotify' : 'Import Public Spotify Playlist URL'}</h3>
                 <p className="settings-muted">
                   {settings.language === 'pt'
                     ? 'Cole o link de uma playlist pública do Spotify para tocar aqui e alimentar suas recomendações.'
@@ -817,15 +1012,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             catch { return []; }
                           })();
                           const nextSeeds = Array.from(new Set([...res.tracks.map(t => t.videoId), ...(Array.isArray(existing) ? existing : [])])).slice(0, 30);
-                          try { localStorage.setItem('potlyfy.native.spotifySeeds.v1', JSON.stringify(nextSeeds)); } catch {}
+                          try { localStorage.setItem('potlyfy.native.spotifySeeds.v1', JSON.stringify(nextSeeds)); window.dispatchEvent(new CustomEvent('potlyfy:spotify-seeds-updated')); } catch {}
+                          let savedOk = false;
+                          if (account.loggedIn) {
+                            const created = await window.potlyfy.createPlaylist?.(res.title || 'Spotify Playlist', res.tracks.map(t => t.videoId), 'Imported from Spotify via Potlyfy');
+                            if (created?.ok) {
+                              savedOk = true;
+                              onRefreshLibrary();
+                            }
+                          }
                           setSpotifyMsg(
                             settings.language === 'pt'
-                              ? `Importada "${res.title}": ${res.tracks.length}/${res.totalSpotify} faixas prontas e adicionadas às recomendações!`
-                              : `Imported "${res.title}": ${res.tracks.length}/${res.totalSpotify} tracks matched & added to recommendations!`
+                              ? `Importada "${res.title}": ${res.tracks.length}/${res.totalSpotify} faixas ${savedOk ? 'salvas no YouTube Music ' : ''}e adicionadas às recomendações!`
+                              : `Imported "${res.title}": ${res.tracks.length}/${res.totalSpotify} tracks ${savedOk ? 'saved to YouTube Music ' : ''}& added to recommendations!`
                           );
                           setSpotifyUrl('');
                           onReplayHistory(res.tracks[0]);
                         }
+                      } catch (err) {
+                        setSpotifyMsg(String((err as Error)?.message || err));
                       } finally {
                         setSpotifyImporting(false);
                       }
@@ -885,7 +1090,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="diag-grid">
                   <div className="diag-card">
                     <span>{s.version}</span>
-                    <strong>Potlyfy Native 2.0.3</strong>
+                    <strong>Potlyfy Native 2.1.0</strong>
                   </div>
                   <div className="diag-card">
                     <span>{s.lastResponse}</span>
@@ -930,6 +1135,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       setCheckingUpdate(true);
                       setUpdateStatus('');
                       setUpdateUrl('');
+                      setUpdateInstallerUrl('');
                       try {
                         const res = await window.potlyfy.checkUpdates?.();
                         if (!res?.ok) {
@@ -945,6 +1151,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               : `New version available: v${res.latestVersion} (current: v${res.currentVersion})`
                           );
                           setUpdateUrl(res.url);
+                          setUpdateInstallerUrl(res.installerUrl || '');
                         } else {
                           setUpdateStatus(
                             settings.language === 'pt'
@@ -961,7 +1168,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       ? (settings.language === 'pt' ? 'Verificando...' : 'Checking...')
                       : (settings.language === 'pt' ? 'Verificar atualizações' : 'Check for updates')}
                   </button>
-                  {updateUrl && (
+                  {updateInstallerUrl && (
+                    <button
+                      type="button"
+                      className="pill-btn primary"
+                      disabled={installingUpdate}
+                      onClick={async () => {
+                        setInstallingUpdate(true);
+                        setUpdateStatus(
+                          settings.language === 'pt'
+                            ? 'Iniciando download da atualização...'
+                            : 'Starting update download...'
+                        );
+                        try {
+                          const res = await window.potlyfy.installUpdate?.(updateInstallerUrl);
+                          if (!res?.ok) {
+                            setInstallingUpdate(false);
+                            setUpdateStatus(
+                              res?.error ||
+                                (settings.language === 'pt'
+                                  ? 'Falha ao atualizar automaticamente.'
+                                  : 'Automatic update failed.')
+                            );
+                          }
+                        } catch (err) {
+                          setInstallingUpdate(false);
+                          setUpdateStatus(String((err as Error)?.message || err));
+                        }
+                      }}
+                    >
+                      {installingUpdate
+                        ? (settings.language === 'pt' ? 'Atualizando...' : 'Updating...')
+                        : (settings.language === 'pt' ? 'Atualizar agora (1 clique)' : 'Update now (1 click)')}
+                    </button>
+                  )}
+                  {updateUrl && !updateInstallerUrl && (
                     <button
                       type="button"
                       className="pill-btn primary"

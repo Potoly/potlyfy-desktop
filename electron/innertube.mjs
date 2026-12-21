@@ -1523,6 +1523,34 @@ export class PotlyfyBackend {
     return { loggedIn: true, items: fresh.items };
   }
 
+  async createPlaylist(title, videoIds = [], description = '') {
+    const logged = await this.isLoggedIn();
+    if (!logged) return { ok: false, error: 'Sign in with Google to create YouTube Music playlists.' };
+    const cleanTitle = String(title || '').trim();
+    if (!cleanTitle) return { ok: false, error: 'Playlist name cannot be empty.' };
+    try {
+      const yt = await this.getClient();
+      const ids = Array.isArray(videoIds) ? videoIds.filter(Boolean).map(String) : [];
+      const resp = await yt.actions.execute('/playlist/create', {
+        client: 'YTMUSIC',
+        title: cleanTitle,
+        description: String(description || ''),
+        privacyStatus: 'PRIVATE',
+        videoIds: ids.slice(0, 100)
+      });
+      const raw = resp?.data || resp;
+      const playlistId = raw?.playlistId || '';
+      if (!playlistId) {
+        return { ok: false, error: 'YouTube Music did not return a playlist ID.' };
+      }
+      await this.cache.delete?.('library:playlists');
+      await this.cache.delete?.('library:full');
+      return { ok: true, playlistId, browseId: `VL${playlistId}` };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Could not create playlist.' };
+    }
+  }
+
   async editPlaylist(rawPlaylistId, patch = {}) {
     const logged = await this.isLoggedIn();
     if (!logged || !rawPlaylistId) return { ok: false, error: 'Entre com sua conta Google para editar playlists.' };

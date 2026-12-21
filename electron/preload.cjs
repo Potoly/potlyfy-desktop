@@ -23,12 +23,26 @@ contextBridge.exposeInMainWorld('potlyfy', {
   editPlaylist: (playlistId, patch) => ipcRenderer.invoke('potlyfy:edit-playlist', playlistId, patch),
   getHistory: (force = false) => ipcRenderer.invoke('potlyfy:history', force),
   checkUpdates: () => ipcRenderer.invoke('potlyfy:check-updates'),
+  installUpdate: (installerUrl) => ipcRenderer.invoke('potlyfy:install-update', installerUrl),
+  onUpdateProgress: (cb) => {
+    const fn = (_, payload) => cb(payload);
+    ipcRenderer.on('potlyfy:update-progress', fn);
+    return () => ipcRenderer.removeListener('potlyfy:update-progress', fn);
+  },
   openExternal: (url) => ipcRenderer.invoke('potlyfy:open-external', url),
   logEvent: (level, scope, message) => ipcRenderer.invoke('potlyfy:log-event', level, scope, message),
   getDiagReport: () => ipcRenderer.invoke('potlyfy:get-diag-report'),
   openLogFolder: () => ipcRenderer.invoke('potlyfy:open-log-folder'),
   reportIssue: (summary) => ipcRenderer.invoke('potlyfy:report-issue', summary),
   importSpotifyPlaylist: (url) => ipcRenderer.invoke('potlyfy:import-spotify', url),
+  createPlaylist: (title, videoIds = [], desc = '') => ipcRenderer.invoke('potlyfy:create-playlist', title, videoIds, desc),
+  spotifyStatus: () => ipcRenderer.invoke('potlyfy:spotify-status'),
+  spotifySetClientId: (id) => ipcRenderer.invoke('potlyfy:spotify-set-client-id', id),
+  spotifyConnect: () => ipcRenderer.invoke('potlyfy:spotify-connect'),
+  spotifyDisconnect: () => ipcRenderer.invoke('potlyfy:spotify-disconnect'),
+  spotifyPlaylists: () => ipcRenderer.invoke('potlyfy:spotify-playlists'),
+  spotifyImportById: (id, name) => ipcRenderer.invoke('potlyfy:spotify-import-by-id', id, name),
+  spotifyTopSeeds: () => ipcRenderer.invoke('potlyfy:spotify-top-seeds'),
   fetchArtDataUrl: (url) => ipcRenderer.invoke('potlyfy:fetch-art', url),
   clearCache: () => ipcRenderer.invoke('potlyfy:clear-cache')
 });

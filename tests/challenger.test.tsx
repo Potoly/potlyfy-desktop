@@ -45,6 +45,14 @@ vi.mock('electron', () => {
       quit: vi.fn()
     },
     BrowserWindow: BrowserWindowMock,
+    dialog: {
+      showOpenDialog: vi.fn(async () => ({ canceled: true, filePaths: [] }))
+    },
+    shell: {
+      openExternal: vi.fn(),
+      openPath: vi.fn(async () => ''),
+      showItemInFolder: vi.fn()
+    },
     ipcMain: {
       handle: vi.fn((channel: string, handler: (...args: any[]) => any) => {
         electronState.ipcHandlers.set(channel, handler);

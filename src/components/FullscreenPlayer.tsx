@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
+  Copy,
+  Download,
   Heart,
+  Loader2,
   Minimize2,
   Pause,
   Play,
@@ -14,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { SyncedLyricLine, Track } from '../types';
 import type { RepeatMode } from '../utils/playerState';
+import { CoverImage } from './CoverImage';
 
 export interface FullscreenPlayerProps {
   track: Track;
@@ -28,6 +33,12 @@ export interface FullscreenPlayerProps {
   liked: boolean;
   volumePct: number;
   muted: boolean;
+  getCurrentTime?: () => number;
+  downloadStatus?: 'idle' | 'downloading' | 'done';
+  downloadPct?: number;
+  copied?: boolean;
+  onDownload?: () => void;
+  onCopyLink?: () => void;
   onTogglePlay: () => void;
   onNext: () => void;
   onPrev: () => void;
@@ -38,6 +49,17 @@ export interface FullscreenPlayerProps {
   onChangeVolume: (pct: number) => void;
   onToggleMute: () => void;
   onExit: () => void;
+}
+
+function findSyncedLineIndex(synced: SyncedLyricLine[], timeSec: number, offsetSec: number): number {
+  const t = timeSec + 0.16 + offsetSec;
+  if (synced.length > 0 && t < synced[0].timeSec) return -1;
+  let idx = -1;
+  for (let i = 0; i < synced.length; i++) {
+    if (synced[i].timeSec <= t) idx = i;
+    else break;
+  }
+  return idx;
 }
 
 function formatTime(sec: number): string {
@@ -58,6 +80,12 @@ export const FullscreenPlayer: React.FC<FullscreenPlayerProps> = ({
   liked,
   volumePct,
   muted,
+  getCurrentTime,
+  downloadStatus = 'idle',
+  downloadPct = 0,
+  copied = false,
+  onDownload,
+  onCopyLink,
   onTogglePlay,
   onNext,
   onPrev,
@@ -73,13 +101,35 @@ export const FullscreenPlayer: React.FC<FullscreenPlayerProps> = ({
   const lineRefs = useRef<(HTMLElement | null)[]>([]);
   const manualPauseUntilRef = useRef(0);
   const [offsetSec, setOffsetSec] = useState(0);
+  const [rafIdx, setRafIdx] = useState<number | null>(null);
 
   useEffect(() => {
     setOffsetSec(0);
+    setRafIdx(null);
     manualPauseUntilRef.current = 0;
   }, [track.videoId]);
 
   const isSynced = Boolean(synced && synced.length > 0);
+
+  useEffect(() => {
+    if (!playing || !isSynced || !synced?.length || !getCurrentTime) {
+      setRafIdx(null);
+      return;
+    }
+    let rafId = 0;
+    let disposed = false;
+    const tick = () => {
+      if (disposed) return;
+      const idx = findSyncedLineIndex(synced, getCurrentTime(), offsetSec);
+      setRafIdx(prev => (prev === idx ? prev : idx));
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      disposed = true;
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [playing, isSynced, synced, offsetSec, getCurrentTime]);
 
   const plainLines = useMemo(() => {
     if (isSynced || !text) return [];
@@ -102,21 +152,15 @@ export const FullscreenPlayer: React.FC<FullscreenPlayerProps> = ({
 
   const activeLineIndex = useMemo(() => {
     if (isSynced && synced) {
-      const t = currentTime + 0.16 + offsetSec;
-      if (synced.length > 0 && t < synced[0].timeSec) return -1;
-      let idx = -1;
-      for (let i = 0; i < synced.length; i++) {
-        if (synced[i].timeSec <= t) idx = i;
-        else break;
-      }
-      return idx;
+      if (rafIdx !== null && playing) return rafIdx;
+      return findSyncedLineIndex(synced, currentTime, offsetSec);
     }
     if (!nonEmptyPlainIndices.length) return -1;
     if (!Number.isFinite(duration) || duration <= 0) return nonEmptyPlainIndices[0];
     const progress = Math.max(0, Math.min(0.9999, currentTime / duration));
     const slot = Math.floor(progress * nonEmptyPlainIndices.length);
     return nonEmptyPlainIndices[Math.min(nonEmptyPlainIndices.length - 1, slot)];
-  }, [isSynced, synced, currentTime, offsetSec, duration, nonEmptyPlainIndices]);
+  }, [isSynced, synced, rafIdx, playing, currentTime, offsetSec, duration, nonEmptyPlainIndices]);
 
   useEffect(() => {
     lineRefs.current.length = isSynced ? (synced?.length || 0) : plainLines.length;
@@ -178,7 +222,7 @@ export const FullscreenPlayer: React.FC<FullscreenPlayerProps> = ({
         <div className="fs-left">
           <div className="fs-cover-wrap">
             {track.cover ? (
-              <img
+              <CoverImage
                 className={`fs-cover${playing ? '' : ' paused'}`}
                 src={track.cover}
                 alt={track.title}
@@ -286,6 +330,43 @@ export const FullscreenPlayer: React.FC<FullscreenPlayerProps> = ({
             >
               <Heart size={16} fill={liked ? 'currentColor' : 'none'} />
             </button>
+
+            {onDownload && (
+              <button
+                type="button"
+                className={`fs-util-btn${downloadStatus === 'done' ? ' downloaded' : ''}`}
+                onClick={onDownload}
+                disabled={downloadStatus === 'downloading'}
+                title={
+                  downloadStatus === 'downloading'
+                    ? `Baixando... ${downloadPct}%`
+                    : downloadStatus === 'done'
+                      ? 'Música baixada (clique para abrir na pasta)'
+                      : 'Baixar música no aparelho'
+                }
+                aria-label="Baixar música no aparelho"
+              >
+                {downloadStatus === 'downloading' ? (
+                  <Loader2 size={16} className="spin" />
+                ) : downloadStatus === 'done' ? (
+                  <Check size={16} />
+                ) : (
+                  <Download size={16} />
+                )}
+              </button>
+            )}
+
+            {onCopyLink && (
+              <button
+                type="button"
+                className={`fs-util-btn${copied ? ' copied' : ''}`}
+                onClick={onCopyLink}
+                title={copied ? 'Link copiado!' : 'Copiar link'}
+                aria-label="Copiar link"
+              >
+                {copied ? <Check size={16} /> : <Copy size={16} />}
+              </button>
+            )}
 
             <div className="fs-vol-group">
               <button

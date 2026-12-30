@@ -740,10 +740,27 @@ input:focus-visible,
 
 .collection-btns {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
   justify-content: center;
-  gap: 10px;
+  gap: 6px;
   margin-top: 4px;
+  width: 100%;
+}
+
+.collection-btns .pill-btn {
+  padding: 0 12px;
+  height: 36px;
+  gap: 5px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.collection-btns .edit-playlist-btn {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
 }
 
 .track-list {
@@ -1134,7 +1151,7 @@ input:focus-visible,
   right: 0;
   bottom: var(--potly-mini-margin, 12px);
   margin: 0 auto;
-  width: min(880px, calc(100vw - 32px));
+  width: min(920px, calc(100vw - 32px));
   height: var(--potly-mini-height, 84px);
   min-height: 64px;
   padding: 6px 64px 24px 84px;
@@ -1275,6 +1292,34 @@ input:focus-visible,
   right: 12px;
   top: 50%;
   transform: translateY(-50%);
+  width: 38px;
+  height: 38px;
+  z-index: 8;
+}
+
+.mini-expand:active {
+  transform: translateY(-50%) scale(0.92);
+}
+
+.mini-cover-btn {
+  z-index: 6;
+}
+
+.mini-download-btn.downloaded,
+.mini-copy-btn.copied,
+.edit-playlist-btn.copied,
+.fs-util-btn.downloaded,
+.fs-util-btn.copied {
+  color: #34d399;
+}
+
+@keyframes potly-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.spin {
+  animation: potly-spin 0.9s linear infinite;
 }
 
 .potly-wave {
@@ -3761,4 +3806,166 @@ input:focus-visible,
   .fs-lyrics-lines {
     align-items: center;
   }
+}
+
+/* ============================================================
+   Explore — "Da comunidade" Carousel & Avatar Badges
+   ============================================================ */
+.community-shelf-header {
+  margin-bottom: 14px;
+}
+
+.community-shelf-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.community-more-btn {
+  border-radius: 999px;
+  padding: 6px 14px;
+  font-size: 12.5px;
+  font-weight: 650;
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+.community-more-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.carousel-nav-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.carousel-arrow-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+
+.carousel-arrow-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.carousel-arrow-btn:active {
+  transform: scale(0.93);
+}
+
+.community-carousel {
+  display: flex;
+  gap: 16px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: x proximity;
+  padding-bottom: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+
+.community-carousel .media-card.community-card {
+  flex: 0 0 184px;
+  width: 184px;
+  scroll-snap-align: start;
+}
+
+.media-card-thumb-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+}
+
+.media-card-thumb-wrap > img:first-child {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.community-avatar-badge {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  width: 34px !important;
+  height: 34px !important;
+  aspect-ratio: 1 / 1;
+  border-radius: 50% !important;
+  object-fit: cover;
+  border: 2px solid rgba(11, 11, 14, 0.92);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55);
+  background: #14151c;
+}
+
+/* ============================================================
+   Spotify Connect Advanced Disclosure & Downloads Settings
+   ============================================================ */
+.spotify-advanced-details {
+  margin-top: 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding-top: 8px;
+}
+
+.spotify-advanced-summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: rgba(245, 246, 248, 0.54);
+  user-select: none;
+  padding: 4px 6px;
+  border-radius: 8px;
+  outline: none;
+  transition: color 0.14s ease, background-color 0.14s ease;
+}
+
+.spotify-advanced-summary:hover {
+  color: rgba(245, 246, 248, 0.82);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.spotify-advanced-summary:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.24);
+}
+
+.spotify-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.spotify-redirect-code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11.5px;
+  color: rgba(245, 246, 248, 0.78);
+  background: rgba(0, 0, 0, 0.28);
+  padding: 6px 8px;
+  border-radius: 8px;
+  word-break: break-all;
+  user-select: all;
+}
+
+.download-dir-card {
+  gap: 12px;
+}
+
+.download-dir-path {
+  display: block;
+  max-width: 280px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

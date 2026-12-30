@@ -23,6 +23,7 @@ export interface CardItem {
   title: string;
   subtitle?: string;
   cover: string;
+  authorAvatar?: string;
   videoId?: string;
   browseId?: string;
 }
@@ -30,6 +31,8 @@ export interface CardItem {
 export interface Shelf {
   title: string;
   items: CardItem[];
+  isCommunity?: boolean;
+  moreBrowseId?: string;
 }
 
 export interface SidebarPlaylist {
@@ -230,7 +233,33 @@ export interface PotlyfyAPI {
   spotifyPlaylists?: () => Promise<{ ok: boolean; playlists?: { id: string; name: string; tracksTotal: number; cover: string; url: string }[]; error?: string }>;
   spotifyImportById?: (id: string, name: string) => Promise<{ ok: boolean; title?: string; totalSpotify?: number; tracks?: Track[]; error?: string }>;
   spotifyTopSeeds?: () => Promise<{ ok: boolean; tracks: Track[] }>;
-  fetchArtDataUrl: (url: string) => Promise<string | null>;
+  downloadTrack?: (
+    track: Pick<Track, 'videoId' | 'title' | 'artists' | 'cover'>,
+    quality?: AudioQuality
+  ) => Promise<{
+    ok: boolean;
+    filePath?: string;
+    fileName?: string;
+    dir?: string;
+    alreadyExists?: boolean;
+    error?: string;
+  }>;
+  onDownloadProgress?: (
+    cb: (payload: {
+      videoId: string;
+      pct: number;
+      received: number;
+      total: number;
+      status: 'downloading' | 'done' | 'error';
+      filePath?: string;
+      error?: string;
+    }) => void
+  ) => () => void;
+  getDownloadDir?: () => Promise<{ dir: string }>;
+  chooseDownloadDir?: () => Promise<{ ok: boolean; canceled?: boolean; dir: string }>;
+  openDownloadsFolder?: () => Promise<boolean>;
+  openDownloadFile?: (filePath: string) => Promise<boolean>;
+  fetchArtDataUrl: (url: string, size?: number) => Promise<string | null>;
   clearCache: () => Promise<boolean>;
 }
 

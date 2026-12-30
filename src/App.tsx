@@ -6,11 +6,15 @@ import {
   ArrowLeft,
   ArrowUp,
   Bell,
+  Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   Compass,
   Copy,
   Disc3,
+  Download,
   GripVertical,
   Heart,
   Home,
@@ -18,6 +22,7 @@ import {
   ListEnd,
   ListPlus,
   ListStart,
+  Loader2,
   LogIn,
   LogOut,
   Maximize2,
@@ -74,6 +79,8 @@ import { DEFAULT_APPEARANCE } from './components/AppearanceModal';
 import { getStrings } from './i18n';
 import { SpotifyLyrics } from './components/SpotifyLyrics';
 import { FullscreenPlayer } from './components/FullscreenPlayer';
+import { CoverImage } from './components/CoverImage';
+import { audioNormalizer, computeCrossfadeEnvelope } from './utils/audioEngine';
 import {
   DEFAULT_PLAYER_SETTINGS,
   SettingsModal,
@@ -123,6 +130,10 @@ export function App() {
   const [libraryData, setLibraryData] = useState<LibraryData | null>(null);
   const [homeArtists, setHomeArtists] = useState<CardItem[]>([]);
   const [forYouTracks, setForYouTracks] = useState<Track[]>([]);
+  const [spotifyPlaylists, setSpotifyPlaylists] = useState<
+    { id: string; name: string; tracksTotal: number; cover: string; url: string }[]
+  >([]);
+  const [spotifyTopTracks, setSpotifyTopTracks] = useState<Track[]>([]);
   const [spotifySeedsVersion, setSpotifySeedsVersion] = useState(0);
   const [playlistSuggestions, setPlaylistSuggestions] = useState<Track[]>([]);
   const [loadingPlSuggestions, setLoadingPlSuggestions] = useState(false);
@@ -243,20 +254,57 @@ export function App() {
   const trackMenuRef = useRef<HTMLDivElement | null>(null);
   const [selectedTracks, setSelectedTracks] = useState<Record<string, Track>>({});
   const [selPlOpen, setSelPlOpen] = useState(false);
+  const lastSelectedRef = useRef<{ listKey: string; index: number } | null>(null);
+  const [downloads, setDownloads] = useState<
+    Record<string, { status: 'downloading' | 'done' | 'error'; pct: number; filePath?: string }>
+  >({});
+  const [communityExpanded, setCommunityExpanded] = useState(false);
+  const communityCarouselRef = useRef<HTMLDivElement | null>(null);
+  const [copiedLinkKey, setCopiedLinkKey] = useState<string | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const autoArtRefreshAtRef = useRef<Record<string, number>>({});
+  const autoArtRefreshTimerRef = useRef<number | null>(null);
   const selectedList = useMemo(() => Object.values(selectedTracks), [selectedTracks]);
 
-  const toggleSelectTrack = useCallback((track: Track) => {
-    setSelectedTracks(prev => {
-      const next = { ...prev };
-      if (next[track.videoId]) delete next[track.videoId];
-      else next[track.videoId] = track;
-      return next;
-    });
-  }, []);
+  const toggleSelectTrack = useCallback(
+    (track: Track, idx?: number, list?: Track[], listKey?: string, shiftKey = false) => {
+      if (
+        shiftKey &&
+        typeof idx === 'number' &&
+        list &&
+        listKey &&
+        lastSelectedRef.current?.listKey === listKey
+      ) {
+        const start = Math.min(lastSelectedRef.current.index, idx);
+        const end = Math.max(lastSelectedRef.current.index, idx);
+        setSelectedTracks(prev => {
+          const next = { ...prev };
+          for (let k = start; k <= end; k++) {
+            const item = list[k];
+            if (item?.videoId) next[item.videoId] = item;
+          }
+          return next;
+        });
+        lastSelectedRef.current = { listKey, index: idx };
+        return;
+      }
+      setSelectedTracks(prev => {
+        const next = { ...prev };
+        if (next[track.videoId]) delete next[track.videoId];
+        else next[track.videoId] = track;
+        return next;
+      });
+      if (typeof idx === 'number' && listKey) {
+        lastSelectedRef.current = { listKey, index: idx };
+      }
+    },
+    []
+  );
 
   const clearSelection = useCallback(() => {
     setSelectedTracks({});
     setSelPlOpen(false);
+    lastSelectedRef.current = null;
   }, []);
 
   const showToast = useCallback(
@@ -306,6 +354,9 @@ export function App() {
   const queueEpochRef = useRef(0);
   const scrollPositionsRef = useRef<Record<string, number>>({});
   const unplayedShuffleRef = useRef<number[]>([]);
+  const crossfadeFiredRef = useRef<string | null>(null);
+  const fadeInStartedAtRef = useRef<number | null>(null);
+  const crossfadeMultRef = useRef<number>(1);
 
   const currentTrack = queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
 
@@ -382,6 +433,172 @@ export function App() {
   const getMasterMediaEl = useCallback((): HTMLMediaElement | null => {
     return isFallbackRef.current ? fallbackVideoRef.current : audioRef.current;
   }, []);
+
+  const getLiveCurrentTime = useCallback((): number => {
+    const el = getMasterMediaEl();
+    if (el && Number.isFinite(el.currentTime)) return el.currentTime;
+    return currentTimeRef.current;
+  }, [getMasterMediaEl]);
+
+  // Listen to real-time local track download progress from Electron main process
+  useEffect(() => {
+    const unsub = window.potlyfy.onDownloadProgress?.(payload => {
+      if (!payload?.videoId) return;
+      setDownloads(prev => ({
+        ...prev,
+        [payload.videoId]: {
+          status: payload.status,
+          pct: payload.pct,
+          filePath: payload.filePath ?? prev[payload.videoId]?.filePath
+        }
+      }));
+    });
+    return () => {
+      unsub?.();
+    };
+  }, []);
+
+  const handleDownloadTrack = useCallback(
+    async (track: Track) => {
+      if (!track?.videoId) return;
+      const existing = downloads[track.videoId];
+      if (existing?.status === 'downloading') return;
+      if (existing?.status === 'done' && existing.filePath) {
+        window.potlyfy.openDownloadFile?.(existing.filePath).catch?.(() => {});
+        return;
+      }
+      if (typeof window.potlyfy.downloadTrack !== 'function') {
+        showToast(
+          playerSettings.language === 'pt'
+            ? 'Download local indisponível neste ambiente.'
+            : 'Local download unavailable in this environment.'
+        );
+        return;
+      }
+      setDownloads(prev => ({
+        ...prev,
+        [track.videoId]: { status: 'downloading', pct: 0 }
+      }));
+      pushLog('info', `Baixando: ${track.title}`);
+      try {
+        const res = await window.potlyfy.downloadTrack(
+          {
+            videoId: track.videoId,
+            title: track.title,
+            artists: track.artists,
+            cover: track.cover
+          },
+          playerSettings.audioQuality || 'high'
+        );
+        if (res?.ok) {
+          setDownloads(prev => ({
+            ...prev,
+            [track.videoId]: { status: 'done', pct: 100, filePath: res.filePath }
+          }));
+          showToast(
+            playerSettings.language === 'pt'
+              ? `${res.alreadyExists ? 'Já baixada' : 'Baixada'}: ${track.title}`
+              : `${res.alreadyExists ? 'Already saved' : 'Downloaded'}: ${track.title}`,
+            {
+              undoLabel: tr.openFolder,
+              onUndo: () => {
+                if (res.filePath) {
+                  window.potlyfy.openDownloadFile?.(res.filePath).catch?.(() => {});
+                } else {
+                  window.potlyfy.openDownloadsFolder?.().catch?.(() => {});
+                }
+              }
+            }
+          );
+        } else {
+          setDownloads(prev => ({
+            ...prev,
+            [track.videoId]: { status: 'error', pct: 0 }
+          }));
+          showToast(
+            res?.error ||
+              (playerSettings.language === 'pt'
+                ? 'Não foi possível baixar esta música.'
+                : 'Could not download this track.')
+          );
+        }
+      } catch (err) {
+        setDownloads(prev => ({
+          ...prev,
+          [track.videoId]: { status: 'error', pct: 0 }
+        }));
+        showToast(
+          err instanceof Error
+            ? err.message
+            : playerSettings.language === 'pt'
+              ? 'Erro ao baixar música.'
+              : 'Error downloading track.'
+        );
+      }
+    },
+    [downloads, playerSettings.audioQuality, playerSettings.language, pushLog, showToast, tr.openFolder]
+  );
+
+  const handleBatchDownload = useCallback(
+    async (tracks: Track[]) => {
+      if (!tracks.length) return;
+      if (typeof window.potlyfy.downloadTrack !== 'function') return;
+      showToast(
+        playerSettings.language === 'pt'
+          ? `Baixando ${tracks.length} faixa(s)...`
+          : `Downloading ${tracks.length} track(s)...`
+      );
+      let okCount = 0;
+      for (const track of tracks) {
+        setDownloads(prev => ({
+          ...prev,
+          [track.videoId]: { status: 'downloading', pct: 0 }
+        }));
+        try {
+          const res = await window.potlyfy.downloadTrack(
+            {
+              videoId: track.videoId,
+              title: track.title,
+              artists: track.artists,
+              cover: track.cover
+            },
+            playerSettings.audioQuality || 'high'
+          );
+          if (res?.ok) {
+            okCount++;
+            setDownloads(prev => ({
+              ...prev,
+              [track.videoId]: { status: 'done', pct: 100, filePath: res.filePath }
+            }));
+          } else {
+            setDownloads(prev => ({
+              ...prev,
+              [track.videoId]: { status: 'error', pct: 0 }
+            }));
+          }
+        } catch {
+          setDownloads(prev => ({
+            ...prev,
+            [track.videoId]: { status: 'error', pct: 0 }
+          }));
+        }
+      }
+      showToast(
+        playerSettings.language === 'pt'
+          ? `${okCount}/${tracks.length} faixa(s) salva(s) no aparelho.`
+          : `${okCount}/${tracks.length} track(s) saved to device.`,
+        okCount > 0
+          ? {
+              undoLabel: tr.openFolder,
+              onUndo: () => {
+                window.potlyfy.openDownloadsFolder?.().catch?.(() => {});
+              }
+            }
+          : undefined
+      );
+    },
+    [playerSettings.audioQuality, playerSettings.language, showToast, tr.openFolder]
+  );
 
   // Apply appearance CSS vars & theme
   useEffect(() => {
@@ -532,11 +749,60 @@ export function App() {
     if (fromHome.length) setHomeArtists(fromHome.slice(0, 12));
   }, [libraryData, shelves]);
 
-  // Listen for Spotify seed updates from SettingsModal
+  // Listen for Spotify seed & auth updates from SettingsModal
   useEffect(() => {
     const onSeedsUpdated = () => setSpotifySeedsVersion(v => v + 1);
     window.addEventListener('potlyfy:spotify-seeds-updated', onSeedsUpdated);
     return () => window.removeEventListener('potlyfy:spotify-seeds-updated', onSeedsUpdated);
+  }, []);
+
+  // Load connected Spotify playlists & top tracks directly into Potlyfy
+  useEffect(() => {
+    let mounted = true;
+    const loadSpotify = async () => {
+      const reqId = trackerRef.current.next('spotify');
+      try {
+        const st = await window.potlyfy.spotifyStatus?.();
+        if (!mounted || !trackerRef.current.isCurrent('spotify', reqId)) return;
+        if (!st?.connected) {
+          setSpotifyPlaylists([]);
+          setSpotifyTopTracks([]);
+          try {
+            localStorage.removeItem('potlyfy.native.spotifySeeds.v1');
+            setSpotifySeedsVersion(v => v + 1);
+          } catch {}
+          return;
+        }
+        const [plsRes, topRes] = await Promise.all([
+          window.potlyfy.spotifyPlaylists?.().catch(() => null),
+          window.potlyfy.spotifyTopSeeds?.().catch(() => null)
+        ]);
+        if (!mounted || !trackerRef.current.isCurrent('spotify', reqId)) return;
+        if (plsRes?.ok && Array.isArray(plsRes.playlists)) {
+          setSpotifyPlaylists(plsRes.playlists);
+        } else if (plsRes?.ok === false) {
+          setSpotifyPlaylists([]);
+        }
+        if (topRes?.ok && Array.isArray(topRes.tracks) && topRes.tracks.length > 0) {
+          setSpotifyTopTracks(topRes.tracks);
+          try {
+            const ex = JSON.parse(localStorage.getItem('potlyfy.native.spotifySeeds.v1') || '[]');
+            const merged = Array.from(
+              new Set([...topRes.tracks.map(t => t.videoId), ...(Array.isArray(ex) ? ex : [])])
+            ).slice(0, 30);
+            localStorage.setItem('potlyfy.native.spotifySeeds.v1', JSON.stringify(merged));
+            setSpotifySeedsVersion(v => v + 1);
+          } catch {}
+        }
+      } catch {}
+    };
+    loadSpotify();
+    const onAuthChanged = () => loadSpotify();
+    window.addEventListener('potlyfy:spotify-auth-changed', onAuthChanged);
+    return () => {
+      mounted = false;
+      window.removeEventListener('potlyfy:spotify-auth-changed', onAuthChanged);
+    };
   }, []);
 
   // Build personalized "Recommended for you" shelf from Spotify seeds, history, and likes
@@ -578,11 +844,17 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [spotifySeedsVersion, history.length, likedIds.size]);
+  }, [spotifySeedsVersion, history.length, history[0]?.track?.videoId, likedIds.size]);
 
   // Fetch suggested songs at the bottom of a playlist
   useEffect(() => {
-    if (view !== 'collection' || !collection || collection.type !== 'playlist' || !collection.tracks.length) {
+    if (
+      view !== 'collection' ||
+      !collection ||
+      collection.type !== 'playlist' ||
+      collection.id.startsWith('spotify:pl:') ||
+      !collection.tracks.length
+    ) {
       setPlaylistSuggestions([]);
       return;
     }
@@ -610,21 +882,36 @@ export function App() {
 
   const handleAddTrackToCurrentPlaylist = useCallback(
     async (track: Track) => {
-      if (!collection || collection.type !== 'playlist') return;
-      const res = await window.potlyfy.editPlaylist?.(collection.id, {
-        addVideoIds: [track.videoId]
-      });
-      if (res?.ok) {
-        setCollection(prev =>
-          prev && prev.id === collection.id
-            ? { ...prev, tracks: [...prev.tracks, track] }
-            : prev
+      if (!collection || collection.type !== 'playlist' || collection.id.startsWith('spotify:pl:')) return;
+      try {
+        const res = await window.potlyfy.editPlaylist?.(collection.id, {
+          addVideoIds: [track.videoId]
+        });
+        if (res?.ok) {
+          setCollection(prev =>
+            prev && prev.id === collection.id
+              ? { ...prev, tracks: [...prev.tracks, track] }
+              : prev
+          );
+          setPlaylistSuggestions(prev => prev.filter(t => t.videoId !== track.videoId));
+          pushLog('info', `Adicionada à playlist: ${track.title}`);
+        } else {
+          showToast(
+            res?.error ||
+              (playerSettings.language === 'pt'
+                ? 'Não foi possível adicionar a faixa à playlist.'
+                : 'Could not add track to playlist.')
+          );
+        }
+      } catch {
+        showToast(
+          playerSettings.language === 'pt'
+            ? 'Erro ao adicionar faixa à playlist.'
+            : 'Error adding track to playlist.'
         );
-        setPlaylistSuggestions(prev => prev.filter(t => t.videoId !== track.videoId));
-        pushLog('info', `Adicionada à playlist: ${track.title}`);
       }
     },
-    [collection, pushLog]
+    [collection, pushLog, showToast, playerSettings.language]
   );
 
   const handleSavePlaylistEdit = useCallback(
@@ -709,17 +996,18 @@ export function App() {
     return () => cancelAnimationFrame(raf);
   }, [view, activeBrowseId, expanded, loadingPage]);
 
-  // Sync volume perceptually to active media elements
+  // Sync volume perceptually to active media elements (respecting crossfade multiplier)
   useEffect(() => {
-    const gain = muted ? 0 : pctToGain(volumePct);
+    const baseGain = muted ? 0 : pctToGain(volumePct);
+    const effectiveGain = Math.max(0, Math.min(1, baseGain * crossfadeMultRef.current));
     const isMuted = muted || volumePct === 0;
     if (audioRef.current) {
       audioRef.current.muted = isMuted;
-      audioRef.current.volume = gain;
+      audioRef.current.volume = effectiveGain;
     }
     if (fallbackVideoRef.current) {
       fallbackVideoRef.current.muted = isMuted;
-      fallbackVideoRef.current.volume = gain;
+      fallbackVideoRef.current.volume = effectiveGain;
     }
     if (videoRef.current) {
       videoRef.current.muted = true;
@@ -728,6 +1016,127 @@ export function App() {
       localStorage.setItem(VOL_KEY, String(volumePct));
     } catch {}
   }, [volumePct, muted, streamUrls, expanded, mediaView]);
+
+  // P6: Web Audio API volume normalization (DynamicsCompressorNode)
+  useEffect(() => {
+    audioNormalizer.sync(audioRef.current, Boolean(playerSettings.normalizeVolume));
+    audioNormalizer.sync(fallbackVideoRef.current, Boolean(playerSettings.normalizeVolume));
+  }, [playerSettings.normalizeVolume, streamUrls, isFallbackMuxedMode]);
+
+  useEffect(() => {
+    if (playing && playerSettings.normalizeVolume) {
+      audioNormalizer.resume(getMasterMediaEl());
+    }
+  }, [playing, playerSettings.normalizeVolume, getMasterMediaEl]);
+
+  const handleCopyLink = useCallback(
+    (url: string, key: string, toastMsg?: string) => {
+      if (!url) return;
+      navigator.clipboard?.writeText(url).catch(() => {});
+      setCopiedLinkKey(key);
+      if (copiedTimerRef.current) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedLinkKey(prev => (prev === key ? null : prev));
+        copiedTimerRef.current = null;
+      }, 1800);
+      showToast(toastMsg || tr.linkCopied);
+    },
+    [showToast, tr.linkCopied]
+  );
+
+  const getCollectionShareUrl = useCallback((col: CollectionData | null): string => {
+    if (!col?.id) return '';
+    if (col.id.startsWith('spotify:pl:')) {
+      return `https://open.spotify.com/playlist/${col.id.slice('spotify:pl:'.length)}`;
+    }
+    if (col.type === 'artist') return `https://music.youtube.com/channel/${col.id}`;
+    if (col.type === 'album') return `https://music.youtube.com/browse/${col.id}`;
+    const listId = col.id.replace(/^VL/, '');
+    return `https://music.youtube.com/playlist?list=${listId}`;
+  }, []);
+
+  // Silent background metadata refresh so stale/expired cover URLs update automatically without clicking Refresh
+  const silentRefreshCovers = useCallback(
+    (scope: 'home' | 'explore' | 'library' | 'collection' | 'playlists') => {
+      const now = Date.now();
+      const cooldownKey = scope === 'collection' ? `collection:${activeBrowseId}` : scope;
+      const last = autoArtRefreshAtRef.current[cooldownKey] || 0;
+      if (now - last < 30_000) return;
+      autoArtRefreshAtRef.current[cooldownKey] = now;
+
+      if (scope === 'playlists' || scope === 'home') {
+        const homeReqId = trackerRef.current.next('home');
+        const libReqId = trackerRef.current.next('library');
+        Promise.allSettled([
+          window.potlyfy.getHome(true),
+          window.potlyfy.getLibraryPlaylists(true)
+        ]).then(([homeRes, plRes]) => {
+          if (trackerRef.current.isCurrent('home', homeReqId) && homeRes.status === 'fulfilled') {
+            const freshShelves = homeRes.value?.data?.shelves;
+            if (freshShelves?.length) setShelves(freshShelves);
+          }
+          if (trackerRef.current.isCurrent('library', libReqId) && plRes.status === 'fulfilled') {
+            const freshPls = plRes.value?.data?.playlists;
+            if (freshPls?.length) setPlaylists(freshPls);
+          }
+        });
+      } else if (scope === 'explore') {
+        const reqId = trackerRef.current.next('explore');
+        window.potlyfy
+          .getExplore(true)
+          .then(res => {
+            if (!trackerRef.current.isCurrent('explore', reqId)) return;
+            if (res?.data?.shelves?.length) setExploreShelves(res.data.shelves);
+          })
+          .catch(() => {});
+      } else if (scope === 'library') {
+        const reqId = trackerRef.current.next('library');
+        window.potlyfy
+          .getLibrary(true)
+          .then(res => {
+            if (!trackerRef.current.isCurrent('library', reqId)) return;
+            const data = res?.data;
+            if (data) {
+              setLibraryData(data);
+              if (data.playlists?.length) setPlaylists(data.playlists);
+            }
+          })
+          .catch(() => {});
+      } else if (scope === 'collection' && activeBrowseId && !activeBrowseId.startsWith('spotify:pl:')) {
+        const reqId = trackerRef.current.next('collection');
+        window.potlyfy
+          .getCollection(activeBrowseId, true)
+          .then(res => {
+            if (!trackerRef.current.isCurrent('collection', reqId)) return;
+            if (res?.data) setCollection(res.data);
+          })
+          .catch(() => {});
+      }
+    },
+    [activeBrowseId]
+  );
+
+  const scheduleAutoArtRefresh = useCallback(
+    (scope: 'home' | 'explore' | 'library' | 'collection' | 'playlists') => {
+      if (autoArtRefreshTimerRef.current) return;
+      autoArtRefreshTimerRef.current = window.setTimeout(() => {
+        autoArtRefreshTimerRef.current = null;
+        silentRefreshCovers(scope);
+      }, 900);
+    },
+    [silentRefreshCovers]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (autoArtRefreshTimerRef.current) {
+        window.clearTimeout(autoArtRefreshTimerRef.current);
+      }
+      if (copiedTimerRef.current) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   // Initial load: auth + home + library playlists
   const refreshAll = useCallback(
@@ -767,11 +1176,20 @@ export function App() {
 
       if (trackerRef.current.isCurrent('library', libReqId)) {
         if (plRes.status === 'fulfilled') {
-          setPlaylists(plRes.value?.data?.playlists || []);
+          const nextPls = plRes.value?.data?.playlists || [];
+          setPlaylists(nextPls);
           if (typeof plRes.value?.data?.loggedIn === 'boolean') {
             setLoggedIn(plRes.value.data.loggedIn);
           }
           setRegionError('library', null);
+          // If cached data returned stale/empty playlist covers, silently revalidate in background
+          const hasMissingCover = nextPls.some(p => !p.isLiked && !p.cover);
+          const cameFromCache =
+            Boolean(plRes.value?.fromCache) ||
+            (homeRes.status === 'fulfilled' && Boolean(homeRes.value?.fromCache));
+          if (!force && (hasMissingCover || cameFromCache)) {
+            scheduleAutoArtRefresh('playlists');
+          }
         } else if (auth) {
           const msg =
             plRes.reason instanceof Error
@@ -781,7 +1199,7 @@ export function App() {
         }
       }
     },
-    [setRegionError, getMasterMediaEl, pushLog, playerSettings.audioQuality]
+    [setRegionError, getMasterMediaEl, pushLog, playerSettings.audioQuality, scheduleAutoArtRefresh]
   );
 
   useEffect(() => {
@@ -836,7 +1254,7 @@ export function App() {
       setSideTab('queue');
     }
   }, [expanded, currentTrack?.videoId, loadingLyrics, sideTab, hasAvailableLyrics]);
-  // Load lyrics when expanded & either side lyrics tab or inline Spotify lyrics is active
+  // P7: Unified lyrics loading gate (Promise.allSettled) so synced/plain never flash unavailable early
   useEffect(() => {
     if ((!expanded && !isFullscreen) || !currentTrack) return;
     if (!isFullscreen && sideTab !== 'lyrics' && !playerSettings.inlineLyrics) return;
@@ -846,65 +1264,70 @@ export function App() {
     setLoadingLyrics(true);
     setLyrics({ videoId: targetVideoId, text: '', footer: '', synced: [] });
 
-    window.potlyfy
-      .getLyrics(targetVideoId)
+    const ytPromise = window.potlyfy.getLyrics(targetVideoId);
+    const syncedPromise =
+      window.potlyfy.getSyncedLyrics?.({
+        title: currentTrack.title,
+        artists: currentTrack.artists,
+        durationSec: durationRef.current || currentTrack.durationSec
+      }) ?? Promise.resolve(null);
+
+    let ytText = '';
+    let ytFooter = '';
+    let ytErrored = false;
+    let syncedLines: { timeSec: number; text: string }[] = [];
+    let syncedPlain = '';
+    let syncedFooter = '';
+
+    const publishState = (finalized: boolean) => {
+      if (!trackerRef.current.isCurrent('lyrics', reqId)) return;
+      const mergedText =
+        ytText ||
+        syncedPlain ||
+        (syncedLines.length ? syncedLines.map(l => l.text).join('\n') : '') ||
+        (finalized
+          ? ytErrored
+            ? 'Não foi possível carregar a letra desta faixa.'
+            : 'Letra indisponível para esta faixa.'
+          : '');
+      const mergedFooter =
+        ytFooter && syncedFooter && !ytFooter.includes(syncedFooter)
+          ? `${ytFooter} · ${syncedFooter}`
+          : ytFooter || syncedFooter || '';
+      setLyrics({
+        videoId: targetVideoId,
+        text: mergedText,
+        footer: mergedFooter,
+        synced: syncedLines
+      });
+    };
+
+    const p1 = ytPromise
       .then(res => {
-        if (!trackerRef.current.isCurrent('lyrics', reqId)) return;
-        const text = res?.data?.text?.trim() || '';
-        setLyrics(prev => ({
-          videoId: targetVideoId,
-          text: text || (prev.videoId === targetVideoId ? prev.text : '') || 'Letra indisponível para esta faixa.',
-          footer: res?.data?.footer || (prev.videoId === targetVideoId ? prev.footer : '') || '',
-          synced: prev.videoId === targetVideoId ? prev.synced : []
-        }));
+        ytText = res?.data?.text?.trim() || '';
+        ytFooter = res?.data?.footer || '';
+        if (ytText) publishState(false);
       })
       .catch(() => {
-        if (!trackerRef.current.isCurrent('lyrics', reqId)) return;
-        setLyrics(prev => ({
-          videoId: targetVideoId,
-          text: prev.videoId === targetVideoId && prev.text
-            ? prev.text
-            : 'Não foi possível carregar a letra desta faixa.',
-          footer: prev.videoId === targetVideoId ? (prev.footer || '') : '',
-          synced: prev.videoId === targetVideoId ? prev.synced : []
-        }));
-      })
-      .finally(() => {
-        if (trackerRef.current.isCurrent('lyrics', reqId) && !syncedPending) {
-          setLoadingLyrics(false);
-        }
+        ytErrored = true;
       });
 
-    const syncedPromise = window.potlyfy.getSyncedLyrics?.({
-      title: currentTrack.title,
-      artists: currentTrack.artists,
-      durationSec: durationRef.current || currentTrack.durationSec
-    });
-    let syncedPending = Boolean(syncedPromise);
-    syncedPromise
-      ?.then(res => {
-        if (!trackerRef.current.isCurrent('lyrics', reqId)) return;
+    const p2 = syncedPromise
+      .then(res => {
         if (res?.synced && res.synced.length > 0) {
-          setLyrics(prev => ({
-            videoId: targetVideoId,
-            text:
-              prev.videoId === targetVideoId && prev.text && !prev.text.startsWith('Letra indisponível') && !prev.text.startsWith('Não foi possível')
-                ? prev.text
-                : res.plain || res.synced.map(l => l.text).join('\n'),
-            footer: prev.videoId === targetVideoId && prev.footer && !prev.footer.includes(res.footer)
-              ? `${prev.footer} · ${res.footer}`
-              : res.footer,
-            synced: res.synced
-          }));
+          syncedLines = res.synced;
+          syncedPlain = res.plain || '';
+          syncedFooter = res.footer || '';
+          publishState(false);
         }
       })
-      .catch(() => {})
-      .finally(() => {
-        syncedPending = false;
-        if (trackerRef.current.isCurrent('lyrics', reqId)) {
-          setLoadingLyrics(false);
-        }
-      });
+      .catch(() => {});
+
+    Promise.allSettled([p1, p2]).finally(() => {
+      if (!trackerRef.current.isCurrent('lyrics', reqId)) return;
+      publishState(true);
+      setLoadingLyrics(false);
+    });
   }, [expanded, isFullscreen, sideTab, playerSettings.inlineLyrics, currentTrack?.videoId]);
 
   // Load related when expanded & related tab open
@@ -1094,6 +1517,38 @@ export function App() {
       setLoadingPage(true);
       const t0 = performance.now();
       try {
+        if (browseId.startsWith('spotify:pl:')) {
+          const spId = browseId.slice('spotify:pl:'.length);
+          const meta = spotifyPlaylists.find(p => p.id === spId);
+          const res = await window.potlyfy.spotifyImportById?.(spId, meta?.name || 'Spotify Playlist');
+          if (
+            !trackerRef.current.isCurrent('collection', reqId) ||
+            !trackerRef.current.isCurrent('pageNav', navReqId)
+          ) {
+            return;
+          }
+          if (!res?.ok || !res.tracks?.length) {
+            setCollection(null);
+            setRegionError(
+              'collection',
+              res?.error ||
+                (playerSettings.language === 'pt'
+                  ? 'Não foi possível carregar as faixas desta playlist do Spotify.'
+                  : 'Could not load tracks from this Spotify playlist.')
+            );
+            return;
+          }
+          setCollection({
+            id: browseId,
+            type: 'playlist',
+            title: res.title || meta?.name || 'Spotify Playlist',
+            subtitle: `Spotify · ${res.tracks.length} ${playerSettings.language === 'pt' ? 'faixas' : 'tracks'}`,
+            cover: meta?.cover || res.tracks[0]?.cover || '',
+            tracks: res.tracks
+          });
+          setLastLoadMs(Math.round(performance.now() - t0));
+          return;
+        }
         const res = await window.potlyfy.getCollection(browseId, force);
         if (
           !trackerRef.current.isCurrent('collection', reqId) ||
@@ -1120,7 +1575,7 @@ export function App() {
         }
       }
     },
-    [saveCurrentScroll, view, activeBrowseId, setRegionError]
+    [saveCurrentScroll, view, activeBrowseId, setRegionError, spotifyPlaylists, playerSettings.language]
   );
 
   const handleBackFromCollection = useCallback(() => {
@@ -1217,7 +1672,10 @@ export function App() {
       if (!tracks.length || index < 0 || index >= tracks.length) return;
       if (!options?.autoAdvance) {
         setMiniPipDismissed(false);
+        fadeInStartedAtRef.current = null;
+        crossfadeMultRef.current = 1;
       }
+      crossfadeFiredRef.current = null;
       const target = tracks[index];
       const nextTracks =
         !options?.preserveQueue && playerSettings.queuePlayMode === 'single'
@@ -1326,7 +1784,15 @@ export function App() {
         }
       }
     },
-    [stopAndClearMedia, setRegionError, resetShufflePool]
+    [
+      stopAndClearMedia,
+      setRegionError,
+      resetShufflePool,
+      playerSettings.queuePlayMode,
+      playerSettings.notifications,
+      playerSettings.audioQuality,
+      pushLog
+    ]
   );
 
   const retryStream = useCallback(() => {
@@ -1345,7 +1811,7 @@ export function App() {
       return;
     }
 
-    const gain = muted ? 0 : pctToGain(volumePct);
+    const gain = muted ? 0 : Math.max(0, Math.min(1, pctToGain(volumePct) * crossfadeMultRef.current));
     const isMuted = muted || volumePct === 0;
 
     if (isFallbackMuxedMode) {
@@ -1493,10 +1959,50 @@ export function App() {
         return;
       }
 
-      playTrackFromList(queue, nextIdx, { preserveQueue: true });
+      playTrackFromList(queue, nextIdx, { preserveQueue: true, autoAdvance: isAutoEnd });
     },
     [queue, queueIndex, shuffle, repeat, resetShufflePool, getMasterMediaEl, playTrackFromList]
   );
+
+  // P6: Smooth crossfade envelope (fade-out before track end + fade-in on auto-advanced track)
+  useEffect(() => {
+    const cfSec = playerSettings.crossfadeSec || 0;
+    if (cfSec <= 0 || !playing || !streamUrls) {
+      if (crossfadeMultRef.current !== 1) {
+        crossfadeMultRef.current = 1;
+        const baseGain = muted ? 0 : pctToGain(volumePct);
+        const master = getMasterMediaEl();
+        if (master) master.volume = baseGain;
+      }
+      return;
+    }
+
+    const tickCrossfade = () => {
+      const master = getMasterMediaEl();
+      if (!master || master.paused) return;
+      const cur = master.currentTime || 0;
+      const dur = Number.isFinite(master.duration) && master.duration > 0 ? master.duration : durationRef.current;
+      const fadeInElapsed =
+        fadeInStartedAtRef.current !== null ? (performance.now() - fadeInStartedAtRef.current) / 1000 : null;
+      const env = computeCrossfadeEnvelope(cur, dur, cfSec, fadeInElapsed);
+      if (fadeInElapsed !== null && fadeInElapsed >= Math.min(cfSec * 0.65, 3)) {
+        fadeInStartedAtRef.current = null;
+      }
+      crossfadeMultRef.current = env.gainMultiplier;
+      const baseGain = muted ? 0 : pctToGain(volumePct);
+      master.volume = Math.max(0, Math.min(1, baseGain * env.gainMultiplier));
+
+      const trackKey = `${currentTrackVideoIdRef.current || ''}:${queueEpochRef.current}`;
+      if (env.shouldAdvanceEarly && repeat !== 'one' && crossfadeFiredRef.current !== trackKey) {
+        crossfadeFiredRef.current = trackKey;
+        fadeInStartedAtRef.current = performance.now();
+        advanceTrack(true);
+      }
+    };
+
+    const id = window.setInterval(tickCrossfade, 100);
+    return () => window.clearInterval(id);
+  }, [playerSettings.crossfadeSec, playing, streamUrls, muted, volumePct, repeat, getMasterMediaEl, advanceTrack]);
 
   const skipNext = useCallback(() => {
     advanceTrack(false);
@@ -1536,13 +2042,19 @@ export function App() {
           : 0;
       const clamped = safeDur > 0 ? Math.max(0, Math.min(safeDur, safeSec)) : safeSec;
       const master = getMasterMediaEl();
-      if (master) master.currentTime = clamped;
+      fadeInStartedAtRef.current = null;
+      crossfadeMultRef.current = 1;
+      crossfadeFiredRef.current = null;
+      if (master) {
+        master.currentTime = clamped;
+        master.volume = muted ? 0 : pctToGain(volumePct);
+      }
       if (videoRef.current && showPrimaryClipVideo) {
         videoRef.current.currentTime = clamped;
       }
       setCurrentTime(clamped);
     },
-    [getMasterMediaEl, showPrimaryClipVideo]
+    [getMasterMediaEl, showPrimaryClipVideo, muted, volumePct]
   );
 
   const handleMediaError = useCallback(
@@ -1570,20 +2082,21 @@ export function App() {
             setRegionError('stream', null);
             setStreamUrls({ audioUrl: fresh.audioUrl, videoUrl: fresh.videoUrl });
             setPlaying(true);
-            if (resumeTime > 0 && audioRef.current) {
+            const isMuxed = Boolean(fresh.videoUrl && fresh.audioUrl === fresh.videoUrl);
+            const targetEl = isMuxed ? fallbackVideoRef.current : audioRef.current;
+            if (resumeTime > 0 && targetEl) {
               if (pendingSeekCleanupRef.current) {
                 pendingSeekCleanupRef.current();
                 pendingSeekCleanupRef.current = null;
               }
-              const a = audioRef.current;
               const seekOnce = () => {
                 pendingSeekCleanupRef.current = null;
                 if (currentTrackVideoIdRef.current !== vid) return;
-                try { a.currentTime = resumeTime; } catch {}
+                try { targetEl.currentTime = resumeTime; } catch {}
               };
-              a.addEventListener('loadedmetadata', seekOnce, { once: true });
+              targetEl.addEventListener('loadedmetadata', seekOnce, { once: true });
               pendingSeekCleanupRef.current = () => {
-                a.removeEventListener('loadedmetadata', seekOnce);
+                targetEl.removeEventListener('loadedmetadata', seekOnce);
               };
             }
           })
@@ -2283,14 +2796,12 @@ export function App() {
   ]);
 
   const toggleExpanded = useCallback(() => {
-    if (!currentTrack) return;
-    if (!expandedRef.current) {
-      saveCurrentScroll();
-      setExpanded(true);
-    } else {
-      setExpanded(false);
-    }
-  }, [currentTrack, saveCurrentScroll]);
+    if (!currentTrack && !loadingTrack) return;
+    setExpanded(prev => {
+      if (!prev) saveCurrentScroll();
+      return !prev;
+    });
+  }, [currentTrack, loadingTrack, saveCurrentScroll]);
 
   const openArtistFromTrack = useCallback(
     (name: string, browseId?: string) => {
@@ -2466,16 +2977,16 @@ export function App() {
           type="button"
           className="track-thumb-btn"
           onClick={e => {
-            if (!isQueueRow && (e.ctrlKey || e.metaKey || hasSelection)) {
+            if (!isQueueRow && (e.shiftKey || e.ctrlKey || e.metaKey || hasSelection)) {
               e.stopPropagation();
-              toggleSelectTrack(t);
+              toggleSelectTrack(t, i, list, options?.keyPrefix || 'list', e.shiftKey);
               return;
             }
             playThis();
           }}
           aria-label={isSelected ? `Desmarcar ${t.title}` : `Reproduzir ${t.title}`}
         >
-          <img className="track-thumb" src={t.cover || undefined} alt="" loading="lazy" />
+          <CoverImage className="track-thumb" src={t.cover || undefined} alt="" loading="lazy" />
         </button>
 
         <div className="track-meta">
@@ -2561,10 +3072,10 @@ export function App() {
               className={`track-select-check${isSelected ? ' checked' : ''}${hasSelection ? ' visible' : ''}`}
               aria-label={isSelected ? `Desmarcar ${t.title}` : `Selecionar ${t.title}`}
               aria-pressed={isSelected}
-              title={isSelected ? 'Desmarcar' : 'Selecionar em massa'}
+              title={isSelected ? 'Desmarcar' : 'Selecionar em massa (Shift+Clique para intervalo)'}
               onClick={e => {
                 e.stopPropagation();
-                toggleSelectTrack(t);
+                toggleSelectTrack(t, i, list, options?.keyPrefix || 'list', e.shiftKey);
               }}
             >
               <span className="track-select-circle" aria-hidden="true">
@@ -2718,6 +3229,32 @@ export function App() {
                     <span>{likedIds.has(t.videoId) ? 'Remover curtida' : 'Curtir música'}</span>
                   </button>
 
+                  <button
+                    type="button"
+                    className="track-more-item"
+                    role="menuitem"
+                    disabled={downloads[t.videoId]?.status === 'downloading'}
+                    onClick={() => {
+                      setTrackMenuKey(null);
+                      handleDownloadTrack(t);
+                    }}
+                  >
+                    {downloads[t.videoId]?.status === 'downloading' ? (
+                      <Loader2 size={14} className="spin" />
+                    ) : downloads[t.videoId]?.status === 'done' ? (
+                      <Check size={14} color="#34d399" />
+                    ) : (
+                      <Download size={14} />
+                    )}
+                    <span>
+                      {downloads[t.videoId]?.status === 'downloading'
+                        ? `${tr.downloadingTrack} ${downloads[t.videoId]?.pct ?? 0}%`
+                        : downloads[t.videoId]?.status === 'done'
+                          ? tr.downloadedTrack
+                          : tr.downloadTrack}
+                    </span>
+                  </button>
+
                   <div className="track-more-divider" />
 
                   <button
@@ -2770,14 +3307,15 @@ export function App() {
     );
   };
 
-  const renderCard = (item: CardItem, keyPrefix = '') => {
+  const renderCard = (item: CardItem, keyPrefix = '', opts?: { isCommunityCard?: boolean }) => {
     const isArtist = item.type === 'artist';
     const isLikedPl = !item.cover && (item.id === 'LM' || item.browseId === 'VLLM');
+    const isCommunity = Boolean(opts?.isCommunityCard);
     return (
       <button
         key={`${keyPrefix}${item.id}-${item.title}`}
         type="button"
-        className={`media-card${isArtist ? ' artist-card' : ''}`}
+        className={`media-card${isArtist ? ' artist-card' : ''}${isCommunity ? ' community-card' : ''}`}
         onClick={() => handleCardClick(item)}
       >
         {isLikedPl ? (
@@ -2785,7 +3323,33 @@ export function App() {
             <Heart size={42} fill="currentColor" color="currentColor" />
           </div>
         ) : (
-          <img src={item.cover || undefined} alt="" loading="lazy" />
+          <div className="media-card-thumb-wrap">
+            <CoverImage
+              src={item.cover || undefined}
+              alt=""
+              loading="lazy"
+              onArtFail={() => {
+                const scope =
+                  view === 'explore'
+                    ? 'explore'
+                    : view === 'library'
+                      ? 'library'
+                      : view === 'collection'
+                        ? 'collection'
+                        : 'home';
+                scheduleAutoArtRefresh(scope);
+              }}
+            />
+            {isCommunity && item.authorAvatar && (
+              <CoverImage
+                className="community-avatar-badge"
+                src={item.authorAvatar}
+                alt=""
+                loading="lazy"
+                fallbackArtSize={64}
+              />
+            )}
+          </div>
         )}
         <span className="media-card-title">{item.title}</span>
         {!isArtist && item.subtitle && <span className="media-card-sub">{item.subtitle}</span>}
@@ -2846,6 +3410,7 @@ export function App() {
       {/* Master <audio> element (continuous master clock in dual mode) */}
       <audio
         ref={audioRef}
+        crossOrigin="anonymous"
         onTimeUpdate={e => {
           if (isFallbackRef.current) return;
           const t = e.currentTarget.currentTime;
@@ -2882,6 +3447,7 @@ export function App() {
       {/* Persistent fallback muxed <video> mounted at .app-shell level (never unmounted on expand/collapse) */}
       <video
         ref={fallbackVideoRef}
+        crossOrigin="anonymous"
         playsInline
         className={showFallbackVideo ? 'expanded-video fallback-video-active' : 'fallback-video-hidden'}
         style={fallbackVideoStyle}
@@ -3257,7 +3823,14 @@ export function App() {
                     <Heart size={18} fill="currentColor" color="currentColor" />
                   </div>
                 ) : (
-                  <img className="nav-cover" src={pl.cover || undefined} alt="" loading="lazy" />
+                  <CoverImage
+                    className="nav-cover"
+                    src={pl.cover || undefined}
+                    alt=""
+                    loading="lazy"
+                    fallbackArtSize={128}
+                    onArtFail={() => scheduleAutoArtRefresh('playlists')}
+                  />
                 )}
                 <div className="nav-text">
                   <span className="nav-title">{pl.isLiked ? tr.likedSongs : pl.title}</span>
@@ -3359,11 +3932,12 @@ export function App() {
                   ) : showFallbackVideo ? (
                     <div ref={fallbackSlotRef} className="expanded-video-slot" aria-label="Player de vídeo" />
                   ) : (
-                    <img
+                    <CoverImage
                       className={`expanded-art${playing ? '' : ' paused'}`}
                       src={currentTrack.cover || undefined}
                       alt={currentTrack.title}
                       onClick={togglePlay}
+                      fallbackArtSize={512}
                     />
                   )}
 
@@ -3392,6 +3966,24 @@ export function App() {
                       >
                         <Heart size={15} fill={isCurrentLiked ? 'currentColor' : 'none'} color="currentColor" />
                       </button>
+                      <button
+                        type="button"
+                        className={`icon-btn tiny mini-copy-btn${copiedLinkKey === `exp:${currentTrack.videoId}` ? ' copied' : ''}`}
+                        onClick={() =>
+                          handleCopyLink(
+                            `https://music.youtube.com/watch?v=${currentTrack.videoId}`,
+                            `exp:${currentTrack.videoId}`
+                          )
+                        }
+                        title={tr.copyLink}
+                        aria-label={tr.copyLink}
+                      >
+                        {copiedLinkKey === `exp:${currentTrack.videoId}` ? (
+                          <Check size={14} />
+                        ) : (
+                          <Copy size={14} />
+                        )}
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -3406,6 +3998,7 @@ export function App() {
                     currentTime={currentTime}
                     duration={duration}
                     playing={playing}
+                    getCurrentTime={getLiveCurrentTime}
                     onSeek={handleSeek}
                     onClose={() => setPlayerSettings(s => ({ ...s, inlineLyrics: false }))}
                   />
@@ -3554,6 +4147,48 @@ export function App() {
                 </section>
               )}
 
+              {spotifyPlaylists.length > 0 && (
+                <section className="shelf spotify-playlists-shelf">
+                  <h2>{tr.spotifyPlaylists}</h2>
+                  <div className="card-row">
+                    {spotifyPlaylists.slice(0, 14).map(pl =>
+                      renderCard(
+                        {
+                          id: `spotify:pl:${pl.id}`,
+                          type: 'playlist',
+                          title: pl.name,
+                          subtitle: pl.tracksTotal > 0 ? `Spotify · ${pl.tracksTotal}` : 'Spotify',
+                          cover: pl.cover,
+                          browseId: `spotify:pl:${pl.id}`
+                        },
+                        'sppl-home-'
+                      )
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {spotifyTopTracks.length > 0 && (
+                <section className="shelf spotify-top-shelf">
+                  <h2>{tr.fromYourSpotify}</h2>
+                  <div className="card-row">
+                    {spotifyTopTracks.map(track =>
+                      renderCard(
+                        {
+                          id: track.videoId,
+                          type: 'song',
+                          title: track.title,
+                          subtitle: track.artists,
+                          cover: track.cover,
+                          videoId: track.videoId
+                        },
+                        'sptop-home-'
+                      )
+                    )}
+                  </div>
+                </section>
+              )}
+
               {homeArtists.length > 0 && (
                 <section className="shelf home-artists-shelf">
                   <h2>{tr.yourArtists}</h2>
@@ -3595,43 +4230,153 @@ export function App() {
             </>
           )}
 
-          {!loadingPage && view === 'explore' && (
+          {!loadingPage && view === 'explore' && (() => {
+            const communityShelf = exploreShelves.find(
+              s => s.isCommunity || /da comunidade|from the community|playlists da comunidade/i.test(s.title || '')
+            );
+            const otherExploreShelves = communityShelf
+              ? exploreShelves.filter(s => s !== communityShelf)
+              : exploreShelves;
+            const scrollCommunity = (dir: -1 | 1) => {
+              const el = communityCarouselRef.current;
+              if (!el) return;
+              const delta = Math.max(320, Math.round(el.clientWidth * 0.78)) * dir;
+              if (typeof el.scrollBy === 'function') {
+                el.scrollBy({ left: delta, behavior: 'smooth' });
+              } else {
+                el.scrollLeft += delta;
+              }
+            };
+            return (
+              <>
+                {renderErrorBanner(errors.explore, () => openExplore(true))}
+                {communityShelf && communityShelf.items.length > 0 && (
+                  <section className="shelf community-shelf" aria-label={tr.fromCommunity}>
+                    <div className="shelf-header-row community-shelf-header">
+                      <h2>{communityShelf.title || tr.fromCommunity}</h2>
+                      <div className="community-shelf-actions">
+                        <button
+                          type="button"
+                          className="pill-btn compact community-more-btn"
+                          onClick={() => {
+                            if (communityShelf.moreBrowseId && !communityExpanded) {
+                              openCollection(communityShelf.moreBrowseId);
+                            } else {
+                              setCommunityExpanded(v => !v);
+                            }
+                          }}
+                        >
+                          {communityExpanded ? tr.less : tr.more}
+                        </button>
+                        {!communityExpanded && (
+                          <div className="carousel-nav-btns">
+                            <button
+                              type="button"
+                              className="carousel-arrow-btn"
+                              onClick={() => scrollCommunity(-1)}
+                              aria-label={tr.prev}
+                              title={tr.prev}
+                            >
+                              <ChevronLeft size={16} />
+                            </button>
+                            <button
+                              type="button"
+                              className="carousel-arrow-btn"
+                              onClick={() => scrollCommunity(1)}
+                              aria-label={tr.next}
+                              title={tr.next}
+                            >
+                              <ChevronRight size={16} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div
+                      ref={communityCarouselRef}
+                      className={communityExpanded ? 'card-row' : 'community-carousel'}
+                    >
+                      {communityShelf.items.map(item =>
+                        renderCard(item, 'exp-comm-', { isCommunityCard: true })
+                      )}
+                    </div>
+                  </section>
+                )}
+                {forYouTracks.length > 0 && (
+                  <section className="shelf for-you-shelf">
+                    <h2>{tr.recommendedForYou}</h2>
+                    <div className="card-row">
+                      {forYouTracks.map(track =>
+                        renderCard(
+                          {
+                            id: track.videoId,
+                            type: 'song',
+                            title: track.title,
+                            subtitle: track.artists,
+                            cover: track.cover,
+                            videoId: track.videoId
+                          },
+                          'foryou-exp-'
+                        )
+                      )}
+                    </div>
+                  </section>
+                )}
+                {spotifyTopTracks.length > 0 && (
+                  <section className="shelf spotify-top-shelf">
+                    <h2>{tr.fromYourSpotify}</h2>
+                    <div className="card-row">
+                      {spotifyTopTracks.map(track =>
+                        renderCard(
+                          {
+                            id: track.videoId,
+                            type: 'song',
+                            title: track.title,
+                            subtitle: track.artists,
+                            cover: track.cover,
+                            videoId: track.videoId
+                          },
+                          'sptop-exp-'
+                        )
+                      )}
+                    </div>
+                  </section>
+                )}
+                {otherExploreShelves.map((shelf, idx) => (
+                  <section className="shelf" key={`${shelf.title}-${idx}`}>
+                    <h2>{shelf.title}</h2>
+                    <div className="card-row">
+                      {shelf.items.map(item => renderCard(item, `exp-${idx}-`))}
+                    </div>
+                  </section>
+                ))}
+              </>
+            );
+          })()}
+
+          {!loadingPage && view === 'library' && (
             <>
-              {renderErrorBanner(errors.explore, () => openExplore(true))}
-              {forYouTracks.length > 0 && (
-                <section className="shelf for-you-shelf">
-                  <h2>{tr.recommendedForYou}</h2>
+              {renderErrorBanner(errors.library, () => openLibrary(true))}
+              {spotifyPlaylists.length > 0 && (
+                <section className="shelf spotify-playlists-shelf">
+                  <h2>{tr.spotifyPlaylists}</h2>
                   <div className="card-row">
-                    {forYouTracks.map(track =>
+                    {spotifyPlaylists.map(pl =>
                       renderCard(
                         {
-                          id: track.videoId,
-                          type: 'song',
-                          title: track.title,
-                          subtitle: track.artists,
-                          cover: track.cover,
-                          videoId: track.videoId
+                          id: `spotify:pl:${pl.id}`,
+                          type: 'playlist',
+                          title: pl.name,
+                          subtitle: pl.tracksTotal > 0 ? `Spotify · ${pl.tracksTotal}` : 'Spotify',
+                          cover: pl.cover,
+                          browseId: `spotify:pl:${pl.id}`
                         },
-                        'foryou-exp-'
+                        'sppl-lib-'
                       )
                     )}
                   </div>
                 </section>
               )}
-              {exploreShelves.map((shelf, idx) => (
-                <section className="shelf" key={`${shelf.title}-${idx}`}>
-                  <h2>{shelf.title}</h2>
-                  <div className="card-row">
-                    {shelf.items.map(item => renderCard(item, `exp-${idx}-`))}
-                  </div>
-                </section>
-              ))}
-            </>
-          )}
-
-          {!loadingPage && view === 'library' && (
-            <>
-              {renderErrorBanner(errors.library, () => openLibrary(true))}
               {!loggedIn ? (
                 <section className="shelf empty-state">
                   <h2>Entre para acessar sua Biblioteca</h2>
@@ -3724,7 +4469,7 @@ export function App() {
               {collection && (
                 <div className="collection-layout">
                   <div className="collection-header">
-                    {collection.cover && <img className="collection-cover" src={collection.cover} alt="" />}
+                    {collection.cover && <CoverImage className="collection-cover" src={collection.cover} alt="" fallbackArtSize={400} />}
                     <h1>{collection.title}</h1>
                     {collection.subtitle && <div className="collection-sub">{collection.subtitle}</div>}
                     {collection.description && <p className="collection-desc">{collection.description}</p>}
@@ -3757,7 +4502,7 @@ export function App() {
                           </button>
                         </>
                       )}
-                      {collection.type === 'playlist' && loggedIn && collection.id !== 'LM' && (
+                      {collection.type === 'playlist' && loggedIn && collection.id !== 'LM' && !collection.id.startsWith('spotify:pl:') && (
                         <button
                           type="button"
                           className="icon-btn edit-playlist-btn"
@@ -3771,6 +4516,26 @@ export function App() {
                           }}
                         >
                           <Pencil size={16} />
+                        </button>
+                      )}
+                      {collection.id && collection.id !== 'LM' && (
+                        <button
+                          type="button"
+                          className={`icon-btn edit-playlist-btn${copiedLinkKey === `col:${collection.id}` ? ' copied' : ''}`}
+                          title={tr.copyLink}
+                          aria-label={tr.copyLink}
+                          onClick={() =>
+                            handleCopyLink(
+                              getCollectionShareUrl(collection),
+                              `col:${collection.id}`
+                            )
+                          }
+                        >
+                          {copiedLinkKey === `col:${collection.id}` ? (
+                            <Check size={16} />
+                          ) : (
+                            <Copy size={16} />
+                          )}
                         </button>
                       )}
                     </div>
@@ -3846,7 +4611,7 @@ export function App() {
                                     className="track-thumb-btn"
                                     onClick={() => playTrackFromList(playlistSuggestions, i)}
                                   >
-                                    <img className="track-thumb" src={t.cover || undefined} alt="" loading="lazy" />
+                                    <CoverImage className="track-thumb" src={t.cover || undefined} alt="" loading="lazy" />
                                   </button>
                                   <div className="track-meta">
                                     <button
@@ -3859,6 +4624,22 @@ export function App() {
                                     <span className="track-artist">{t.artists}</span>
                                   </div>
                                   <div className="track-actions">
+                                    <button
+                                      type="button"
+                                      className="icon-btn tiny"
+                                      disabled={downloads[t.videoId]?.status === 'downloading'}
+                                      onClick={() => handleDownloadTrack(t)}
+                                      title={tr.downloadTrack}
+                                      aria-label={`${tr.downloadTrack}: ${t.title}`}
+                                    >
+                                      {downloads[t.videoId]?.status === 'downloading' ? (
+                                        <Loader2 size={14} className="spin" />
+                                      ) : downloads[t.videoId]?.status === 'done' ? (
+                                        <Check size={14} color="#34d399" />
+                                      ) : (
+                                        <Download size={14} />
+                                      )}
+                                    </button>
                                     <button
                                       type="button"
                                       className="pill-btn compact"
@@ -3979,7 +4760,7 @@ export function App() {
             onClick={toggleExpanded}
             aria-label={expanded ? 'Recolher player' : 'Expandir player'}
           >
-            <img className="mini-cover" src={currentTrack.cover} alt="" />
+            <CoverImage className="mini-cover" src={currentTrack.cover} alt="" fallbackArtSize={128} />
           </button>
         ) : (
           <div className="mini-cover placeholder">
@@ -4054,10 +4835,11 @@ export function App() {
                             }
                           }}
                         >
-                          <img
+                          <CoverImage
                             src={pl.cover || undefined}
                             alt=""
                             className="addpl-thumb"
+                            fallbackArtSize={64}
                           />
                           <span className="addpl-title">{pl.title}</span>
                         </button>
@@ -4068,6 +4850,48 @@ export function App() {
               </div>
             )}
           </div>
+          <button
+            type="button"
+            className={`icon-btn mini-download-btn${currentTrack && downloads[currentTrack.videoId]?.status === 'done' ? ' downloaded' : ''}`}
+            onClick={() => currentTrack && handleDownloadTrack(currentTrack)}
+            disabled={!currentTrack || Boolean(currentTrack && downloads[currentTrack.videoId]?.status === 'downloading')}
+            title={
+              currentTrack && downloads[currentTrack.videoId]?.status === 'downloading'
+                ? `${tr.downloadingTrack} ${downloads[currentTrack.videoId]?.pct ?? 0}%`
+                : currentTrack && downloads[currentTrack.videoId]?.status === 'done'
+                  ? `${tr.downloadedTrack} (${tr.openFolder})`
+                  : tr.downloadTrack
+            }
+            aria-label={tr.downloadTrack}
+          >
+            {currentTrack && downloads[currentTrack.videoId]?.status === 'downloading' ? (
+              <Loader2 size={17} className="spin" />
+            ) : currentTrack && downloads[currentTrack.videoId]?.status === 'done' ? (
+              <Check size={17} />
+            ) : (
+              <Download size={17} />
+            )}
+          </button>
+          <button
+            type="button"
+            className={`icon-btn mini-copy-btn${currentTrack && copiedLinkKey === `mini:${currentTrack.videoId}` ? ' copied' : ''}`}
+            onClick={() =>
+              currentTrack &&
+              handleCopyLink(
+                `https://music.youtube.com/watch?v=${currentTrack.videoId}`,
+                `mini:${currentTrack.videoId}`
+              )
+            }
+            disabled={!currentTrack}
+            title={tr.copyLink}
+            aria-label={tr.copyLink}
+          >
+            {currentTrack && copiedLinkKey === `mini:${currentTrack.videoId}` ? (
+              <Check size={16} />
+            ) : (
+              <Copy size={16} />
+            )}
+          </button>
           <button
             type="button"
             className={`icon-btn mini-like-btn${isCurrentLiked ? ' liked' : ''}`}
@@ -4166,7 +4990,7 @@ export function App() {
           type="button"
           className="icon-btn mini-expand"
           onClick={toggleExpanded}
-          disabled={!currentTrack}
+          disabled={!currentTrack && !loadingTrack}
           title={expanded ? 'Recolher player (Esc)' : 'Expandir player'}
           aria-label={expanded ? 'Recolher player' : 'Expandir player'}
         >
@@ -4244,6 +5068,23 @@ export function App() {
           liked={isCurrentLiked}
           volumePct={volumePct}
           muted={muted}
+          getCurrentTime={getLiveCurrentTime}
+          downloadStatus={
+            downloads[currentTrack.videoId]?.status === 'downloading'
+              ? 'downloading'
+              : downloads[currentTrack.videoId]?.status === 'done'
+                ? 'done'
+                : 'idle'
+          }
+          downloadPct={downloads[currentTrack.videoId]?.pct ?? 0}
+          copied={copiedLinkKey === `fs:${currentTrack.videoId}`}
+          onDownload={() => handleDownloadTrack(currentTrack)}
+          onCopyLink={() =>
+            handleCopyLink(
+              `https://music.youtube.com/watch?v=${currentTrack.videoId}`,
+              `fs:${currentTrack.videoId}`
+            )
+          }
           onTogglePlay={togglePlay}
           onNext={skipNext}
           onPrev={skipPrev}
@@ -4349,6 +5190,17 @@ export function App() {
           >
             <ListEnd size={13} /> {tr.addToQueue}
           </button>
+          <button
+            type="button"
+            className="pill-btn compact"
+            onClick={() => {
+              const batch = [...selectedList];
+              clearSelection();
+              handleBatchDownload(batch);
+            }}
+          >
+            <Download size={13} /> {tr.downloadTrack}
+          </button>
           {loggedIn && (
             <div className="selection-pl-wrap">
               <button
@@ -4382,7 +5234,7 @@ export function App() {
                             clearSelection();
                           }}
                         >
-                          <img src={pl.cover || undefined} alt="" className="addpl-thumb" />
+                          <CoverImage src={pl.cover || undefined} alt="" className="addpl-thumb" fallbackArtSize={64} />
                           <span className="addpl-title">{pl.title}</span>
                         </button>
                       ))}

@@ -237,6 +237,24 @@ function classifyCardType(item, browseId, videoId) {
   return 'playlist';
 }
 
+function extractAvatarThumb(item) {
+  const candidates = [
+    item?.author?.thumbnails,
+    item?.author?.thumbnail?.contents,
+    item?.author_thumbnail?.contents,
+    item?.author_thumbnail,
+    item?.avatar?.thumbnails,
+    item?.avatar?.contents,
+    item?.channel_thumbnail?.contents,
+    item?.channel_thumbnail?.thumbnails
+  ];
+  for (const c of candidates) {
+    const u = pickBestThumb(Array.isArray(c) ? c : c?.thumbnails);
+    if (u) return u;
+  }
+  return '';
+}
+
 function normalizeCard(item) {
   if (!item || item.type === 'Message') return null;
   const title = textOf(item?.title) || item?.name || '';
@@ -249,6 +267,7 @@ function normalizeCard(item) {
 
   const thumbs = item?.thumbnail?.contents || item?.thumbnails || item?.thumbnail || [];
   const cover = pickBestThumb(thumbs);
+  const authorAvatar = extractAvatarThumb(item);
 
   const endpointBrowseId = item?.endpoint?.payload?.browseId || item?.on_tap?.payload?.browseId || '';
   const rawId = item?.id || '';
@@ -276,6 +295,7 @@ function normalizeCard(item) {
     title,
     subtitle,
     cover: cover || (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : ''),
+    ...(authorAvatar ? { authorAvatar } : {}),
     videoId,
     browseId
   };
@@ -737,18 +757,186 @@ export class PotlyfyBackend {
     return this._cached(key, 5 * 60_000, fetcher);
   }
 
+  async _fetchCommunityPlaylists(yt, existingExploreShelves = []) {
+    const isCommunityTitle = (t) => /da comunidade|from the community|community playlists|playlists da comunidade/i.test(String(t || ''));
+    const communityItems = [];
+    const seen = new Set();
+    let moreBrowseId = '';
+    let resolvedTitle = '';
+
+    const pushCommunityCard = (card, preferCommunityOnly = false) => {
+      if (!card || !card.browseId) return;
+      if (card.type !== 'playlist' && !isPlaylistBrowseId(card.browseId)) return;
+      const bId = card.browseId;
+      if (bId === 'LM' || bId === 'VLLM') return;
+      if (preferCommunityOnly && (bId.startsWith('RDCLAK') || bId.startsWith('OLAK'))) return;
+      if (seen.has(bId)) return;
+      seen.add(bId);
+      communityItems.push({ ...card, type: 'playlist' });
+    };
+
+    // 1. Check if Explore already returned a community shelf
+    for (const s of existingExploreShelves) {
+      if (isCommunityTitle(s.title)) {
+        if (!resolvedTitle) resolvedTitle = s.title;
+        if (!moreBrowseId && s.moreBrowseId) moreBrowseId = s.moreBrowseId;
+        for (const it of (s.items || [])) pushCommunityCard(it, false);
+      }
+    }
+
+    // 2. Check Home feed (+ up to 2 continuations) where YouTube Music places "Da comunidade"
+    if (communityItems.length < 8 && typeof yt?.music?.getHomeFeed === 'function') {
+      try {
+        let feed = await yt.music.getHomeFeed();
+        const scanSections = (sections) => {
+          for (const sec of (sections || [])) {
+            const title = textOf(sec?.header?.title) || textOf(sec?.title) || '';
+            if (!isCommunityTitle(title)) continue;
+            if (!resolvedTitle) resolvedTitle = title;
+            const more =
+              sec?.header?.more_content_button?.endpoint?.payload?.browseId ||
+              sec?.more_content?.endpoint?.payload?.browseId ||
+              '';
+            if (more && !moreBrowseId) moreBrowseId = more;
+            const rawItems = sec?.contents || sec?.items || [];
+            for (const raw of rawItems) {
+              const card = normalizeCard(raw);
+              if (card) pushCommunityCard(card, false);
+            }
+          }
+        };
+        scanSections(feed?.sections);
+        let contPages = 0;
+        while (communityItems.length < 6 && feed?.has_continuation && typeof feed.getContinuation === 'function' && contPages < 2) {
+          contPages += 1;
+          try {
+            feed = await feed.getContinuation();
+            scanSections(feed?.sections);
+          } catch {
+            break;
+          }
+        }
+      } catch {}
+    }
+
+    // 3. Fallback: search YouTube Music Community Playlists directly (filter param EgeKAQQoAEABagoQAxAEEAkQBRAK)
+    if (communityItems.length < 10 && typeof yt?.actions?.execute === 'function') {
+      const COMMUNITY_FILTER = 'EgeKAQQoAEABagoQAxAEEAkQBRAK';
+      const queries = ['R&B br', 'rap nacional', 'vibe drive'];
+      const rawTextOf = (node) => {
+        if (!node) return '';
+        if (typeof node === 'string') return node;
+        if (typeof node.simpleText === 'string') return node.simpleText;
+        if (Array.isArray(node.runs)) return node.runs.map(r => r?.text || '').join('');
+        return typeof node.text === 'string' ? node.text : '';
+      };
+
+      const results = await Promise.allSettled(
+        queries.map(q =>
+          yt.actions.execute('/search', {
+            client: 'YTMUSIC',
+            query: q,
+            params: COMMUNITY_FILTER
+          })
+        )
+      );
+
+      for (const r of results) {
+        if (r.status !== 'fulfilled') continue;
+        const root = r.value?.data || r.value || {};
+        const tabs = root?.contents?.tabbedSearchResultsRenderer?.tabs || [];
+        const sectionLists = [];
+        for (const tab of tabs) {
+          const sl = tab?.tabRenderer?.content?.sectionListRenderer?.contents;
+          if (Array.isArray(sl)) sectionLists.push(...sl);
+        }
+        for (const sec of sectionLists) {
+          const rows =
+            sec?.musicShelfRenderer?.contents ||
+            sec?.musicCarouselShelfRenderer?.contents ||
+            [];
+          for (const row of rows) {
+            const resp = row?.musicResponsiveListItemRenderer;
+            if (resp) {
+              const cols = Array.isArray(resp.flexColumns) ? resp.flexColumns : [];
+              const title = rawTextOf(cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text);
+              const subtitle = rawTextOf(cols[1]?.musicResponsiveListItemFlexColumnRenderer?.text)
+                .replace(/^playlist\s*[·•]\s*/i, '')
+                .trim();
+              const browseId =
+                resp?.navigationEndpoint?.browseEndpoint?.browseId ||
+                cols[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId ||
+                '';
+              const thumbs = resp?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails || [];
+              const cover = pickBestThumb(Array.isArray(thumbs) ? thumbs.filter(Boolean) : []);
+              if (title && browseId) {
+                pushCommunityCard(
+                  {
+                    id: browseId,
+                    type: 'playlist',
+                    title,
+                    subtitle,
+                    cover,
+                    browseId
+                  },
+                  true
+                );
+              }
+              continue;
+            }
+            const twoRow = row?.musicTwoRowItemRenderer;
+            if (twoRow) {
+              const card = normalizeRawTwoRowItem(twoRow);
+              if (card) pushCommunityCard(card, true);
+            }
+          }
+        }
+        if (communityItems.length >= 18) break;
+      }
+    }
+
+    if (!communityItems.length) return null;
+    return {
+      title: resolvedTitle || 'Da comunidade',
+      items: communityItems.slice(0, 18),
+      isCommunity: true,
+      ...(moreBrowseId ? { moreBrowseId } : {})
+    };
+  }
+
   async getExplore(force = false) {
-    const key = 'explore:main';
+    const key = 'explore:v2:main';
     const fetcher = async () => {
       const yt = await this.getClient();
       const ex = await yt.music.getExplore();
       const shelves = [];
       for (const sec of (ex?.sections || [])) {
         const title = textOf(sec?.header?.title) || textOf(sec?.title) || '';
+        const moreBrowseId =
+          sec?.header?.more_content_button?.endpoint?.payload?.browseId ||
+          sec?.more_content?.endpoint?.payload?.browseId ||
+          '';
         const rawItems = sec?.contents || sec?.items || [];
         const items = rawItems.map(normalizeCard).filter(Boolean).slice(0, 18);
-        if (items.length) shelves.push({ title: title || 'Explorar', items });
+        if (items.length) {
+          shelves.push({
+            title: title || 'Explorar',
+            items,
+            ...(moreBrowseId ? { moreBrowseId } : {})
+          });
+        }
       }
+
+      try {
+        const communityShelf = await this._fetchCommunityPlaylists(yt, shelves);
+        if (communityShelf && communityShelf.items.length > 0) {
+          const filtered = shelves.filter(
+            s => !/da comunidade|from the community|community playlists|playlists da comunidade/i.test(s.title || '')
+          );
+          return { shelves: [communityShelf, ...filtered] };
+        }
+      } catch {}
+
       return { shelves };
     };
     if (force) {
@@ -1034,7 +1222,7 @@ export class PotlyfyBackend {
   }
 
   async getCollection(browseId, force = false) {
-    const key = `col:v5:${browseId}`;
+    const key = `col:v6:${browseId}`;
     const fetcher = async () => {
       const yt = await this.getClient();
       const isArtist = isArtistBrowseId(browseId);
@@ -1110,7 +1298,14 @@ export class PotlyfyBackend {
             };
             pushPl(pl?.items || pl?.contents || []);
             let pages = 0;
-            while (pl?.has_continuation && typeof pl.getContinuation === 'function' && pages < 5 && collected.length < 500) {
+            const deadline = Date.now() + 15_000;
+            while (
+              pl?.has_continuation &&
+              typeof pl.getContinuation === 'function' &&
+              pages < 40 &&
+              collected.length < 2500 &&
+              Date.now() < deadline
+            ) {
               pages += 1;
               try {
                 const next = await pl.getContinuation();

@@ -395,4 +395,83 @@ describe('PotlyfyBackend', () => {
     ytMock.music.getLibrary.mockRejectedValue(new Error('503 Unavailable'));
     await expect(backend.getLibrary(true)).rejects.toThrow('503 Unavailable');
   });
+
+  it('paginates artist full catalog beyond 150 songs (no 5-page truncation)', async () => {
+    const backend = new PotlyfyBackend(cache, async () => cookieStr);
+    const makeBatch = (pageIdx, count) =>
+      Array.from({ length: count }, (_, i) => ({
+        video_id: `art_p${pageIdx}_${i}`,
+        title: { text: `Song ${pageIdx}-${i}` },
+        artists: [{ name: 'Prolific Artist' }]
+      }));
+
+    ytMock.music.getArtist.mockResolvedValue({
+      header: { title: { text: 'Prolific Artist' } },
+      sections: [
+        {
+          type: 'MusicShelf',
+          header: { title: { text: 'Músicas' } },
+          more_content: { endpoint: { payload: { browseId: 'VLOLAK_ALL_SONGS' } } },
+          contents: makeBatch(0, 5)
+        }
+      ]
+    });
+
+    const makePage = (pageIdx) => ({
+      items: makeBatch(pageIdx, 30),
+      has_continuation: pageIdx < 7,
+      getContinuation: async () => makePage(pageIdx + 1)
+    });
+    ytMock.music.getPlaylist.mockResolvedValue(makePage(0));
+
+    const res = await backend.getCollection('UCprolific123', true);
+    expect(res.data.type).toBe('artist');
+    expect(res.data.tracks).toHaveLength(240);
+  });
+
+  it('getExplore places "Da comunidade" community playlists shelf at index 0', async () => {
+    const backend = new PotlyfyBackend(cache, async () => cookieStr);
+    ytMock.music.getExplore.mockResolvedValue({
+      sections: [
+        {
+          header: { title: { text: 'Novos álbuns' } },
+          contents: [
+            {
+              title: { text: 'Album Novo' },
+              item_type: 'album',
+              endpoint: { payload: { browseId: 'MPRE_NEW_1' } }
+            }
+          ]
+        }
+      ]
+    });
+    ytMock.music.getHomeFeed.mockResolvedValue({
+      sections: [
+        {
+          header: { title: { text: 'Da comunidade' } },
+          contents: [
+            {
+              title: { text: 'R&B br' },
+              subtitle: { text: 'zama · 40 mil visualizações' },
+              item_type: 'playlist',
+              endpoint: { payload: { browseId: 'VLPL_COMM_1' } }
+            },
+            {
+              title: { text: 'drive' },
+              subtitle: { text: 'DHs · 4,1 mil visualizações' },
+              item_type: 'playlist',
+              endpoint: { payload: { browseId: 'VLPL_COMM_2' } }
+            }
+          ]
+        }
+      ]
+    });
+    ytMock.actions.execute.mockResolvedValue({ data: {} });
+
+    const ex = await backend.getExplore(true);
+    expect(ex.data.shelves[0].title).toBe('Da comunidade');
+    expect(ex.data.shelves[0].isCommunity).toBe(true);
+    expect(ex.data.shelves[0].items.map(i => i.title)).toEqual(['R&B br', 'drive']);
+    expect(ex.data.shelves[1].title).toBe('Novos álbuns');
+  });
 });

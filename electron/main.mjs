@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, nativeImage, net, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, net, session, shell } from 'electron';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -24,9 +24,12 @@ let preferMuxedForSession = false;
 
 function sanitizeLogText(raw) {
   return String(raw || '')
+    .replace(/[\r\n]+/g, ' ')
     .replace(/SAPISID=[^;\s]+/gi, 'SAPISID=[redacted]')
     .replace(/__Secure-[^=;\s]+=[^;\s]+/gi, '[cookie-redacted]')
+    .replace(/(sp_dc|sp_key|client-token|access_token|refresh_token|client_token)\s*[:=]\s*[^\s;,&"]+/gi, '$1=[redacted]')
     .replace(/Authorization:\s*[^\r\n]+/gi, 'Authorization: [redacted]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi, 'Bearer [redacted]')
     .replace(/pot=[^&\s]+/gi, 'pot=[redacted]')
     .slice(0, 600);
 }
@@ -51,7 +54,26 @@ function buildDiagReportText() {
     `Time: ${new Date().toISOString()}`,
     `---`
   ].join('\n');
-  return `${header}\n${diagRing.slice(-150).join('\n') || '(no events recorded)'}`;
+  let lines = diagRing.slice(-150);
+  if (diagLogFile) {
+    try {
+      if (fs.existsSync(diagLogFile)) {
+        const fileLines = fs.readFileSync(diagLogFile, 'utf8').split(/\r?\n/).filter(Boolean);
+        if (fileLines.length > 0) {
+          const seen = new Set(fileLines.slice(-150));
+          const merged = [...fileLines.slice(-150)];
+          for (const l of diagRing) {
+            if (!seen.has(l)) {
+              seen.add(l);
+              merged.push(l);
+            }
+          }
+          lines = merged.slice(-150);
+        }
+      }
+    } catch {}
+  }
+  return `${header}\n${lines.join('\n') || '(no events recorded)'}`;
 }
 
 app.setAppUserModelId('com.potlyfy.native');
@@ -319,6 +341,7 @@ async function handleStreamProxyRequest(req, res) {
       }
 
       res.writeHead(206, {
+        'Access-Control-Allow-Origin': '*',
         'Accept-Ranges': 'bytes',
         'Content-Range': `bytes ${chunk.actualStart}-${chunk.actualEnd}/${chunk.total}`,
         'Content-Length': String(chunk.buf.byteLength),
@@ -344,6 +367,7 @@ async function handleStreamProxyRequest(req, res) {
         }
       }
       res.writeHead(200, {
+        'Access-Control-Allow-Origin': '*',
         'Accept-Ranges': 'bytes',
         'Content-Length': String(entry.totalSize || 0),
         'Content-Type': entry.contentType || 'application/octet-stream',
@@ -366,6 +390,7 @@ async function handleStreamProxyRequest(req, res) {
     }
 
     res.writeHead(200, {
+      'Access-Control-Allow-Origin': '*',
       'Accept-Ranges': 'bytes',
       'Content-Length': String(first.total),
       'Content-Type': first.contentType,
@@ -467,6 +492,8 @@ function closeStreamProxy() {
     streamPruneTimer = null;
   }
   if (streamProxyServer) {
+    try { streamProxyServer.closeIdleConnections?.(); } catch {}
+    try { streamProxyServer.closeAllConnections?.(); } catch {}
     try { streamProxyServer.close(); } catch {}
     streamProxyServer = null;
     streamProxyPort = 0;
@@ -517,6 +544,18 @@ app.whenReady().then(async () => {
     }
   } catch {}
   recordDiag('info', 'app', `Started Potlyfy Native v${app.getVersion?.() || '2.0.0'} on ${process.platform} ${process.arch}`);
+  try {
+    session.defaultSession.webRequest.onBeforeSendHeaders(
+      { urls: ['*://*.googleusercontent.com/*', '*://*.ggpht.com/*'] },
+      (details, callback) => {
+        const headers = { ...details.requestHeaders };
+        for (const k of Object.keys(headers)) {
+          if (k.toLowerCase() === 'referer') delete headers[k];
+        }
+        callback({ requestHeaders: headers });
+      }
+    );
+  } catch {}
   cache = new DiskRamCache(path.join(app.getPath('userData'), 'cache'));
   backend = new PotlyfyBackend(cache, getMusicCookieString);
   spotify = new SpotifyClient(app.getPath('userData'), (level, scope, msg) => recordDiag(level, scope, msg));
@@ -533,7 +572,7 @@ app.whenReady().then(async () => {
     try {
       return await backend.search(String(query || ''), filter);
     } catch (err) {
-      recordDiag('error', 'search', `Search failed query="${String(query || '').slice(0, 60)}" filter=${String(filter || 'all')}: ${err?.message || err}`);
+      recordDiag('error', 'search', `Search failed filter=${String(filter || 'all')}: ${err?.message || err}`);
       throw err;
     }
   });
@@ -581,7 +620,12 @@ app.whenReady().then(async () => {
       if (!res.ok) return { ok: false, currentVersion, latestVersion: currentVersion, hasUpdate: false, url: '' };
       const json = await res.json();
       const latestTag = String(json?.tag_name || '').replace(/^v/i, '');
-      const parseVer = (v) => String(v || '0.0.0').split('.').map(n => Number(n) || 0);
+      const parseVer = (v) =>
+        String(v || '0.0.0')
+          .replace(/^v/i, '')
+          .split('-')[0]
+          .split('.')
+          .map(n => Number(n) || 0);
       const cur = parseVer(currentVersion);
       const lat = parseVer(latestTag);
       const hasUpdate =
@@ -589,11 +633,19 @@ app.whenReady().then(async () => {
         (lat[0] === cur[0] && lat[1] > cur[1]) ||
         (lat[0] === cur[0] && lat[1] === cur[1] && lat[2] > cur[2]);
       const assets = Array.isArray(json?.assets) ? json.assets : [];
-      const exeAsset = assets.find(a =>
-        typeof a?.name === 'string' &&
-        /\.exe$/i.test(a.name) &&
-        typeof a?.browser_download_url === 'string'
-      );
+      const exeAsset =
+        assets.find(
+          a =>
+            typeof a?.name === 'string' &&
+            /setup.*\.exe$/i.test(a.name) &&
+            typeof a?.browser_download_url === 'string'
+        ) ||
+        assets.find(
+          a =>
+            typeof a?.name === 'string' &&
+            /\.exe$/i.test(a.name) &&
+            typeof a?.browser_download_url === 'string'
+        );
       return {
         ok: true,
         currentVersion,
@@ -607,12 +659,16 @@ app.whenReady().then(async () => {
       return { ok: false, currentVersion, latestVersion: currentVersion, hasUpdate: false, url: '', installerUrl: '', sizeBytes: 0 };
     }
   });
+  let updateInFlight = false;
   ipcMain.handle('potlyfy:install-update', async (_, rawInstallerUrl) => {
+    if (updateInFlight) return { ok: false, error: 'Update already in progress.' };
+    updateInFlight = true;
     const urlStr = String(rawInstallerUrl || '');
     let parsed;
     try {
       parsed = new URL(urlStr);
     } catch {
+      updateInFlight = false;
       return { ok: false, error: 'Invalid update URL.' };
     }
     const allowedHost =
@@ -621,6 +677,7 @@ app.whenReady().then(async () => {
         parsed.pathname.startsWith('/Potoly/potlyfy-desktop/releases/download/')) ||
         parsed.hostname === 'objects.githubusercontent.com');
     if (!allowedHost || !/\.exe$/i.test(parsed.pathname)) {
+      updateInFlight = false;
       return { ok: false, error: 'Update URL is not a trusted Potlyfy installer.' };
     }
 
@@ -632,9 +689,21 @@ app.whenReady().then(async () => {
       } catch {}
     };
 
-    const destPath = path.join(os.tmpdir(), 'Potlyfy-Setup-Update.exe');
+    const tmpDir = os.tmpdir();
+    const stamp = Date.now();
+    const partPath = path.join(tmpDir, `Potlyfy-Setup-Update-${stamp}.exe.part`);
+    const destPath = path.join(tmpDir, `Potlyfy-Setup-Update-${stamp}.exe`);
     let outStream = null;
     try {
+      // Best-effort cleanup of old temp updater files
+      try {
+        for (const f of fs.readdirSync(tmpDir)) {
+          if (/^(Potlyfy-Setup-Update.*\.(exe|part)|potlyfy-apply-update-.*\.ps1)$/i.test(f)) {
+            try { fs.unlinkSync(path.join(tmpDir, f)); } catch {}
+          }
+        }
+      } catch {}
+
       recordDiag('info', 'updater', `Downloading update from ${parsed.hostname}${parsed.pathname}`);
       const res = await fetch(parsed.href, {
         headers: { 'User-Agent': 'PotlyfyNative/' + (app.getVersion?.() || '2.0.0') },
@@ -645,15 +714,25 @@ app.whenReady().then(async () => {
       }
       const total = Number(res.headers.get('content-length')) || 0;
       let received = 0;
-      outStream = fs.createWriteStream(destPath);
+      outStream = fs.createWriteStream(partPath);
+      let streamErr = null;
+      outStream.on('error', (e) => { streamErr = e; });
       const reader = res.body.getReader();
       let lastEmit = 0;
       while (true) {
+        if (streamErr) throw streamErr;
         const { done, value } = await reader.read();
         if (done) break;
         if (value) {
           received += value.byteLength;
-          outStream.write(Buffer.from(value));
+          const okWrite = outStream.write(Buffer.from(value));
+          if (!okWrite) {
+            await new Promise((resolve, reject) => {
+              if (streamErr) return reject(streamErr);
+              outStream.once('drain', resolve);
+              outStream.once('error', reject);
+            });
+          }
           const now = Date.now();
           if (now - lastEmit >= 120 || (total > 0 && received >= total)) {
             lastEmit = now;
@@ -663,31 +742,101 @@ app.whenReady().then(async () => {
         }
       }
       await new Promise((resolve, reject) => {
+        if (streamErr) return reject(streamErr);
         outStream.end(() => resolve());
-        outStream.on('error', reject);
+        outStream.once('error', reject);
       });
       outStream = null;
 
-      const stat = fs.statSync(destPath);
-      if (stat.size < 1_000_000) {
+      const stat = fs.statSync(partPath);
+      if (stat.size < 1_000_000 || (total > 0 && stat.size !== total)) {
+        try { fs.unlinkSync(partPath); } catch {}
         return { ok: false, error: 'Downloaded installer is incomplete.' };
       }
+      fs.renameSync(partPath, destPath);
 
       emitProgress({ stage: 'installing', received: stat.size, total: stat.size, pct: 100 });
-      recordDiag('info', 'updater', `Launching silent updater (${stat.size} bytes)`);
-      const child = spawn(destPath, ['/S', '--updated'], {
-        detached: true,
-        stdio: 'ignore'
-      });
-      child.unref();
-      setTimeout(() => app.quit(), 450);
+      recordDiag('info', 'updater', `Launching detached updater helper (${stat.size} bytes)`);
+
+      if (process.platform === 'win32') {
+        const scriptPath = path.join(tmpDir, `potlyfy-apply-update-${stamp}.ps1`);
+        const appExe = app.getPath('exe');
+        const psScript = [
+          'param([int]$PidToWait, [string]$Installer, [string]$AppExe)',
+          '$deadline = (Get-Date).AddSeconds(8)',
+          'while ((Get-Date) -lt $deadline) {',
+          '  if (-not (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue)) { break }',
+          '  Start-Sleep -Milliseconds 300',
+          '}',
+          'if (Get-Process -Id $PidToWait -ErrorAction SilentlyContinue) {',
+          '  Stop-Process -Id $PidToWait -Force -ErrorAction SilentlyContinue',
+          '  Start-Sleep -Milliseconds 600',
+          '}',
+          '$proc = Start-Process -FilePath $Installer -ArgumentList "/S","--updated","--force-run" -Wait -PassThru',
+          'if (-not $proc -or $proc.ExitCode -ne 0) {',
+          '  Start-Process -FilePath $Installer -ArgumentList "--updated","--force-run"',
+          '} else {',
+          '  Start-Sleep -Seconds 2',
+          '  $running = Get-Process -Name "Potlyfy Native" -ErrorAction SilentlyContinue',
+          '  if (-not $running -and (Test-Path $AppExe)) {',
+          '    Start-Process -FilePath $AppExe',
+          '  }',
+          '}',
+          'Start-Sleep -Seconds 2',
+          'Remove-Item -LiteralPath $Installer -Force -ErrorAction SilentlyContinue',
+          'Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue'
+        ].join('\r\n');
+        fs.writeFileSync(scriptPath, psScript, 'utf8');
+        const child = spawn(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-WindowStyle',
+            'Hidden',
+            '-File',
+            scriptPath,
+            '-PidToWait',
+            String(process.pid),
+            '-Installer',
+            destPath,
+            '-AppExe',
+            appExe
+          ],
+          { detached: true, stdio: 'ignore', windowsHide: true }
+        );
+        child.on('error', (e) => {
+          recordDiag('error', 'updater', `Updater helper spawn error: ${e?.message || e}`);
+        });
+        child.unref();
+      } else {
+        const child = spawn(destPath, ['/S', '--updated', '--force-run'], {
+          detached: true,
+          stdio: 'ignore'
+        });
+        child.on('error', (e) => {
+          recordDiag('error', 'updater', `Updater spawn error: ${e?.message || e}`);
+        });
+        child.unref();
+      }
+
+      setTimeout(() => {
+        closeStreamProxy();
+        app.quit();
+        setTimeout(() => app.exit(0), 2500).unref();
+      }, 250);
       return { ok: true };
     } catch (err) {
       if (outStream) {
         try { outStream.destroy(); } catch {}
       }
+      try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
       recordDiag('error', 'updater', `Update failed: ${err?.message || err}`);
       return { ok: false, error: err?.message || 'Failed to install update.' };
+    } finally {
+      updateInFlight = false;
     }
   });
   ipcMain.handle('potlyfy:open-external', (_, rawUrl) => {
@@ -717,7 +866,11 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('potlyfy:report-issue', (_, summary) => {
     const title = encodeURIComponent(`[Bug] ${String(summary || 'Playback / app error').slice(0, 80)}`);
-    const bodyText = `Describe what happened:\n\n\`\`\`\n${buildDiagReportText().slice(-3200)}\n\`\`\``;
+    const full = buildDiagReportText();
+    const parts = full.split('\n---\n');
+    const header = parts[0] || '';
+    const logBody = (parts[1] || '').slice(-2200);
+    const bodyText = `Describe what happened:\n\n\`\`\`\n${header}\n---\n${logBody}\n\`\`\``;
     const url = `https://github.com/Potoly/potlyfy-desktop/issues/new?title=${title}&body=${encodeURIComponent(bodyText)}`;
     shell.openExternal(url);
     return true;
@@ -738,17 +891,23 @@ app.whenReady().then(async () => {
   ipcMain.handle('potlyfy:spotify-import-by-id', async (_, playlistId, name) => {
     try {
       const tracksRaw = await spotify.getPlaylistTracks(String(playlistId || ''));
+      const slice = tracksRaw.slice(0, 60);
       const matched = [];
       const seen = new Set();
-      for (const item of tracksRaw.slice(0, 60)) {
-        try {
-          const sr = await backend.search(`${item.title} ${item.artist}`.trim(), 'song');
-          const first = sr?.data?.songs?.[0];
+      const CONCURRENCY = 4;
+      for (let i = 0; i < slice.length; i += CONCURRENCY) {
+        const batch = slice.slice(i, i + CONCURRENCY);
+        const results = await Promise.allSettled(
+          batch.map(item => backend.search(`${item.title} ${item.artist}`.trim(), 'song'))
+        );
+        for (const r of results) {
+          if (r.status !== 'fulfilled') continue;
+          const first = r.value?.data?.songs?.[0];
           if (first && first.videoId && !seen.has(first.videoId)) {
             seen.add(first.videoId);
             matched.push(first);
           }
-        } catch {}
+        }
       }
       return { ok: true, title: String(name || 'Spotify Playlist'), totalSpotify: tracksRaw.length, tracks: matched };
     } catch (e) {
@@ -832,17 +991,385 @@ app.whenReady().then(async () => {
     return true;
   });
 
-  ipcMain.handle('potlyfy:fetch-art', async (_, rawUrl) => {
+  const downloadConfigPath = path.join(app.getPath('userData'), 'download-config.json');
+  const activeDownloads = new Set();
+
+  function getDownloadDir() {
+    try {
+      if (fs.existsSync(downloadConfigPath)) {
+        const parsed = JSON.parse(fs.readFileSync(downloadConfigPath, 'utf8'));
+        if (parsed?.dir && typeof parsed.dir === 'string' && parsed.dir.trim()) {
+          return parsed.dir.trim();
+        }
+      }
+    } catch {}
+    let base = '';
+    try { base = app.getPath('music'); } catch {}
+    if (!base) {
+      try { base = app.getPath('downloads'); } catch {}
+    }
+    return path.join(base || os.homedir(), 'Potlyfy');
+  }
+
+  function setDownloadDir(dir) {
+    try {
+      fs.writeFileSync(downloadConfigPath, JSON.stringify({ dir }), 'utf8');
+    } catch {}
+  }
+
+  function sanitizeFilename(raw) {
+    return String(raw || 'track')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^\.+|\.+$/g, '')
+      .slice(0, 120) || 'track';
+  }
+
+  function extFromContentType(ct, rawUrl) {
+    const lower = String(ct || '').toLowerCase();
+    if (lower.includes('audio/mp4') || lower.includes('mp4a')) return 'm4a';
+    if (lower.includes('audio/webm') || lower.includes('opus')) return 'webm';
+    if (lower.includes('audio/mpeg') || lower.includes('mp3')) return 'mp3';
+    if (lower.includes('audio/ogg')) return 'ogg';
+    if (lower.includes('video/mp4')) return 'mp4';
+    try {
+      const mime = new URL(rawUrl).searchParams.get('mime') || '';
+      if (mime.includes('audio/mp4')) return 'm4a';
+      if (mime.includes('audio/webm')) return 'webm';
+      if (mime.includes('video/mp4')) return 'mp4';
+    } catch {}
+    return 'm4a';
+  }
+
+  const emitDownloadProgress = (payload) => {
+    try {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('potlyfy:download-progress', payload);
+      }
+    } catch {}
+  };
+
+  ipcMain.handle('potlyfy:get-download-dir', () => ({ dir: getDownloadDir() }));
+
+  ipcMain.handle('potlyfy:choose-download-dir', async () => {
+    const res = await dialog.showOpenDialog(mainWin || undefined, {
+      title: 'Escolher pasta de downloads do Potlyfy',
+      defaultPath: getDownloadDir(),
+      properties: ['openDirectory', 'createDirectory']
+    });
+    if (res.canceled || !res.filePaths?.[0]) {
+      return { ok: false, canceled: true, dir: getDownloadDir() };
+    }
+    const chosen = res.filePaths[0];
+    setDownloadDir(chosen);
+    return { ok: true, dir: chosen };
+  });
+
+  ipcMain.handle('potlyfy:open-downloads-folder', async () => {
+    try {
+      const dir = getDownloadDir();
+      fs.mkdirSync(dir, { recursive: true });
+      await shell.openPath(dir);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('potlyfy:open-download-file', async (_, rawFilePath) => {
+    try {
+      const dir = path.resolve(getDownloadDir());
+      const resolved = path.resolve(String(rawFilePath || ''));
+      const inDir = resolved.toLowerCase().startsWith(dir.toLowerCase() + path.sep) || resolved.toLowerCase() === dir.toLowerCase();
+      if (!inDir || !fs.existsSync(resolved)) return false;
+      shell.showItemInFolder(resolved);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('potlyfy:download-track', async (_, rawTrack, quality = 'high') => {
+    const track = rawTrack && typeof rawTrack === 'object' ? rawTrack : {};
+    const videoId = String(track.videoId || '').trim();
+    if (!videoId) return { ok: false, error: 'Faixa inválida para download.' };
+    if (activeDownloads.has(videoId)) return { ok: false, error: 'Download já em andamento.' };
+
+    activeDownloads.add(videoId);
+    const targetDir = getDownloadDir();
+    let partPath = '';
+    let outStream = null;
+
+    const cleanupPart = () => {
+      if (outStream) {
+        try { outStream.destroy(); } catch {}
+        outStream = null;
+      }
+      if (partPath) {
+        try { if (fs.existsSync(partPath)) fs.unlinkSync(partPath); } catch {}
+      }
+    };
+
+    try {
+      fs.mkdirSync(targetDir, { recursive: true });
+      emitDownloadProgress({ videoId, pct: 0, received: 0, total: 0, status: 'downloading' });
+
+      const downloadStream = async (useMuxed) => {
+        const stream = await backend.getStream(videoId, useMuxed, quality || 'high', useMuxed);
+        const rawUrl = stream?.audioUrl || stream?.videoUrl;
+        if (!rawUrl) throw new Error('Stream indisponível para download.');
+
+        const entry = {
+          url: rawUrl,
+          client: detectStreamClient(rawUrl),
+          videoId,
+          kind: 'audio',
+          refreshed: true,
+          totalSize: null,
+          contentType: ''
+        };
+
+        const ac = new AbortController();
+        const first = await fetchUpstreamChunk(entry, 0, CHUNK_BYTES - 1, ac.signal);
+        if (!first.ok) {
+          const err = new Error(`Falha ao baixar stream (HTTP ${first.status}).`);
+          err.httpStatus = first.status;
+          throw err;
+        }
+
+        const ext = extFromContentType(first.contentType, rawUrl);
+        const cleanArtists = String(track.artists || '').split(/·|•/)[0].trim();
+        const baseName = sanitizeFilename(cleanArtists ? `${cleanArtists} - ${track.title || videoId}` : (track.title || videoId));
+        let destPath = path.join(targetDir, `${baseName}.${ext}`);
+        // If already downloaded cleanly with same size, skip re-downloading
+        if (fs.existsSync(destPath)) {
+          try {
+            const st = fs.statSync(destPath);
+            if (st.size > 16_384 && (!first.total || Math.abs(st.size - first.total) < 4096)) {
+              return { filePath: destPath, fileName: path.basename(destPath), alreadyExists: true };
+            }
+          } catch {}
+        }
+
+        partPath = `${destPath}.${Date.now()}.part`;
+        outStream = fs.createWriteStream(partPath);
+        let streamErr = null;
+        outStream.on('error', (e) => { streamErr = e; });
+
+        const writeBuf = async (buf) => {
+          if (streamErr) throw streamErr;
+          if (!outStream.write(buf)) {
+            await new Promise((resolve, reject) => {
+              if (streamErr) return reject(streamErr);
+              outStream.once('drain', resolve);
+              outStream.once('error', reject);
+            });
+          }
+        };
+
+        const total = first.total || 0;
+        let received = first.buf.byteLength;
+        await writeBuf(first.buf);
+        let cursor = first.actualEnd + 1;
+        let lastEmit = 0;
+
+        const maybeEmit = (force = false) => {
+          const now = Date.now();
+          if (force || now - lastEmit >= 120) {
+            lastEmit = now;
+            const pct = total > 0 ? Math.min(99, Math.round((received / total) * 100)) : 0;
+            emitDownloadProgress({ videoId, pct, received, total, status: 'downloading' });
+          }
+        };
+        maybeEmit(true);
+
+        while (total > 0 && cursor < total) {
+          const nextEnd = Math.min(total - 1, cursor + CHUNK_BYTES - 1);
+          const next = await fetchUpstreamChunk(entry, cursor, nextEnd, ac.signal);
+          if (!next.ok) {
+            const err = new Error(`Download interrompido (HTTP ${next.status}).`);
+            err.httpStatus = next.status;
+            throw err;
+          }
+          if (next.buf.byteLength === 0) break;
+          await writeBuf(next.buf);
+          received += next.buf.byteLength;
+          cursor = next.actualEnd + 1;
+          maybeEmit(false);
+        }
+
+        await new Promise((resolve, reject) => {
+          if (streamErr) return reject(streamErr);
+          outStream.end(() => resolve());
+          outStream.once('error', reject);
+        });
+        outStream = null;
+
+        fs.renameSync(partPath, destPath);
+        partPath = '';
+        return { filePath: destPath, fileName: path.basename(destPath), alreadyExists: false };
+      };
+
+      let result;
+      try {
+        result = await downloadStream(preferMuxedForSession);
+      } catch (firstErr) {
+        cleanupPart();
+        if (!preferMuxedForSession && (firstErr?.httpStatus === 403 || firstErr?.httpStatus === 410)) {
+          recordDiag('info', 'download', `Retrying download with muxed fallback videoId=${videoId}`);
+          result = await downloadStream(true);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      recordDiag('info', 'download', `Saved track videoId=${videoId} -> ${result.fileName}`);
+      emitDownloadProgress({
+        videoId,
+        pct: 100,
+        received: 1,
+        total: 1,
+        status: 'done',
+        filePath: result.filePath
+      });
+      return { ok: true, dir: targetDir, ...result };
+    } catch (err) {
+      cleanupPart();
+      const message = err?.message || 'Não foi possível baixar esta música.';
+      recordDiag('error', 'download', `Failed videoId=${videoId}: ${message}`);
+      emitDownloadProgress({ videoId, pct: 0, received: 0, total: 0, status: 'error', error: message });
+      return { ok: false, error: message };
+    } finally {
+      activeDownloads.delete(videoId);
+    }
+  });
+
+  const artCacheDir = path.join(app.getPath('userData'), 'art-cache');
+  const inflightArt = new Map(); // normalizedUrl -> Promise<{ buf, mime } | null>
+  const artFileIndex = new Map(); // hash -> { filePath, mime }
+  const ART_EXT_BY_MIME = {
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'image/gif': '.gif'
+  };
+  const ART_MIME_BY_EXT = {
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif'
+  };
+
+  try {
+    fs.mkdirSync(artCacheDir, { recursive: true });
+    for (const name of fs.readdirSync(artCacheDir)) {
+      const ext = path.extname(name).toLowerCase();
+      const mime = ART_MIME_BY_EXT[ext];
+      if (!mime) continue;
+      const hash = name.slice(0, -ext.length);
+      if (/^[a-f0-9]{32,64}$/.test(hash)) {
+        artFileIndex.set(hash, { filePath: path.join(artCacheDir, name), mime });
+      }
+    }
+  } catch {}
+
+  function hashArtUrl(urlStr) {
+    return crypto.createHash('sha256').update(urlStr).digest('hex').slice(0, 40);
+  }
+
+  function readCachedArtFromDisk(hash) {
+    const indexed = artFileIndex.get(hash);
+    if (indexed) {
+      try {
+        if (fs.existsSync(indexed.filePath)) {
+          const buf = fs.readFileSync(indexed.filePath);
+          if (buf.length > 64) return { buf, mime: indexed.mime };
+        }
+      } catch {}
+      artFileIndex.delete(hash);
+    }
+    return null;
+  }
+
+  function saveArtToDisk(hash, buf, rawContentType) {
+    try {
+      fs.mkdirSync(artCacheDir, { recursive: true });
+      const cleanCt = String(rawContentType || '').split(';')[0].trim().toLowerCase();
+      let ext = ART_EXT_BY_MIME[cleanCt] || '';
+      if (!ext) {
+        if (buf[0] === 0x89 && buf[1] === 0x50) ext = '.png';
+        else if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) ext = '.webp';
+        else if (buf[0] === 0x47 && buf[1] === 0x49) ext = '.gif';
+        else ext = '.jpg';
+      }
+      const mime = ART_MIME_BY_EXT[ext] || 'image/jpeg';
+      const destPath = path.join(artCacheDir, `${hash}${ext}`);
+      const partPath = `${destPath}.${process.pid}.${Date.now()}.part`;
+      fs.writeFileSync(partPath, buf);
+      fs.renameSync(partPath, destPath);
+      artFileIndex.set(hash, { filePath: destPath, mime });
+      return { buf, mime };
+    } catch {
+      return { buf, mime: 'image/jpeg' };
+    }
+  }
+
+  ipcMain.handle('potlyfy:fetch-art', async (_, rawUrl, rawSize = 64) => {
     try {
       const u = new URL(String(rawUrl || ''));
-      if (u.protocol !== 'https:' || !/(^|\.)(ytimg\.com|googleusercontent\.com|ggpht\.com|youtube\.com)$/.test(u.hostname)) {
-        return null;
+      const allowedHost =
+        u.protocol === 'https:' &&
+        /(^|\.)(ytimg\.com|googleusercontent\.com|ggpht\.com|youtube\.com|scdn\.co|spotifycdn\.com)$/.test(u.hostname);
+      if (!allowedHost) return null;
+
+      // Normalize away transient retry query params so disk cache hits across retries
+      const cacheUrl = new URL(u.href);
+      cacheUrl.searchParams.delete('_pt_retry');
+      const key = cacheUrl.href;
+      const hash = hashArtUrl(key);
+
+      let entry = readCachedArtFromDisk(hash);
+      if (!entry) {
+        let inflight = inflightArt.get(key);
+        if (!inflight) {
+          inflight = (async () => {
+            try {
+              const res = await net.fetch(key, {
+                headers: {
+                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'
+                }
+              });
+              if (!res.ok) return null;
+              const ct = String(res.headers.get('content-type') || '');
+              if (ct && !ct.toLowerCase().startsWith('image/')) return null;
+              const buf = Buffer.from(await res.arrayBuffer());
+              if (buf.length < 100) return null;
+              return saveArtToDisk(hash, buf, ct);
+            } catch {
+              return null;
+            }
+          })().finally(() => {
+            inflightArt.delete(key);
+          });
+          inflightArt.set(key, inflight);
+        }
+        entry = await inflight;
       }
-      const res = await net.fetch(u.href);
-      if (!res.ok) return null;
-      const buf = Buffer.from(await res.arrayBuffer());
-      const img = nativeImage.createFromBuffer(buf).resize({ width: 64, height: 64 });
-      return img.toDataURL();
+
+      if (!entry?.buf?.length) return null;
+
+      const sizeNum = Number(rawSize);
+      // rawSize === 0 means return original cached bytes directly (crisp + zero re-encode cost)
+      if (!Number.isFinite(sizeNum) || sizeNum <= 0 || sizeNum >= 512) {
+        return `data:${entry.mime};base64,${entry.buf.toString('base64')}`;
+      }
+      const targetSize = Math.max(32, Math.min(544, Math.round(sizeNum)));
+      const img = nativeImage.createFromBuffer(entry.buf);
+      if (img.isEmpty()) return null;
+      return img.resize({ width: targetSize, height: targetSize }).toDataURL();
     } catch {
       return null;
     }

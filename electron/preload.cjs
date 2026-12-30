@@ -44,6 +44,16 @@ contextBridge.exposeInMainWorld('potlyfy', {
   spotifyPlaylists: () => ipcRenderer.invoke('potlyfy:spotify-playlists'),
   spotifyImportById: (id, name) => ipcRenderer.invoke('potlyfy:spotify-import-by-id', id, name),
   spotifyTopSeeds: () => ipcRenderer.invoke('potlyfy:spotify-top-seeds'),
-  fetchArtDataUrl: (url) => ipcRenderer.invoke('potlyfy:fetch-art', url),
+  downloadTrack: (track, quality = 'high') => ipcRenderer.invoke('potlyfy:download-track', track, quality),
+  onDownloadProgress: (cb) => {
+    const fn = (_, payload) => cb(payload);
+    ipcRenderer.on('potlyfy:download-progress', fn);
+    return () => ipcRenderer.removeListener('potlyfy:download-progress', fn);
+  },
+  getDownloadDir: () => ipcRenderer.invoke('potlyfy:get-download-dir'),
+  chooseDownloadDir: () => ipcRenderer.invoke('potlyfy:choose-download-dir'),
+  openDownloadsFolder: () => ipcRenderer.invoke('potlyfy:open-downloads-folder'),
+  openDownloadFile: (filePath) => ipcRenderer.invoke('potlyfy:open-download-file', filePath),
+  fetchArtDataUrl: (url, size = 64) => ipcRenderer.invoke('potlyfy:fetch-art', url, size),
   clearCache: () => ipcRenderer.invoke('potlyfy:clear-cache')
 });

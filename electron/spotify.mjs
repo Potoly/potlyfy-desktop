@@ -42,6 +42,7 @@ export class SpotifyClient {
     this.data = this._load();
     this._refreshPromise = null;
     this._connectPromise = null;
+    this._sessionEpoch = 0;
   }
 
   _log(level, message) {
@@ -99,6 +100,7 @@ export class SpotifyClient {
   }
 
   async disconnect() {
+    this._sessionEpoch += 1;
     const savedClientId = this.getClientId();
     this.data = savedClientId ? { clientId: savedClientId } : {};
     this._save();
@@ -134,7 +136,8 @@ export class SpotifyClient {
           Cookie: cookieHeader,
           Accept: 'application/json',
           'User-Agent': WEB_USER_AGENT
-        }
+        },
+        signal: AbortSignal.timeout(15_000)
       });
       if (!res.ok) {
         return { token: null, status: String(res.status) };
@@ -226,10 +229,80 @@ export class SpotifyClient {
     }
   }
 
-  async _validateProfile(accessToken) {
+  _buildApiHeaders(accessToken, clientToken = '') {
+    const headers = {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json'
+    };
+    const ct = String(clientToken || this.data.clientToken || '').trim();
+    if (ct && this.data.authMode !== 'pkce') {
+      headers['client-token'] = ct;
+      headers['app-platform'] = 'WebPlayer';
+    }
+    return headers;
+  }
+
+  async _extractPageProfileAndPlaylists(win) {
+    if (!win || win.isDestroyed()) return { profile: null, playlists: [] };
+    try {
+      const url = win.webContents.getURL() || '';
+      if (!url.includes('open.spotify.com')) return { profile: null, playlists: [] };
+      const res = await win.webContents.executeJavaScript(
+        `(() => {
+          try {
+            let profile = null;
+            const userBtn = document.querySelector('[data-testid="user-widget-link"], [data-testid="user-widget-avatar"]');
+            if (userBtn) {
+              const name = (userBtn.getAttribute('aria-label') || userBtn.getAttribute('title') || userBtn.textContent || '').trim();
+              const img = userBtn.querySelector('img') || (userBtn.tagName === 'IMG' ? userBtn : null);
+              if (name || img) {
+                profile = { id: 'spotify-web', name: name || 'Spotify', avatar: img ? (img.getAttribute('src') || '') : '' };
+              }
+            }
+            const seen = new Set();
+            const playlists = [];
+            const links = Array.from(document.querySelectorAll('a[href*="/playlist/"]'));
+            for (const a of links) {
+              const href = a.getAttribute('href') || '';
+              const m = href.match(/\\/playlist\\/([A-Za-z0-9]{10,})/);
+              if (!m || seen.has(m[1])) continue;
+              const id = m[1];
+              const row = a.closest('[role="listitem"], [data-testid="rootlist-item"], li, div') || a;
+              const textEl = a.querySelector('[data-testid="entityTitle"], p, span') || a;
+              const rawName = (textEl.textContent || a.getAttribute('aria-label') || a.getAttribute('title') || '').trim();
+              if (!rawName || rawName.length > 140) continue;
+              const img = row.querySelector('img');
+              seen.add(id);
+              playlists.push({
+                id,
+                name: rawName,
+                tracksTotal: 0,
+                cover: img ? (img.getAttribute('src') || '') : '',
+                url: 'https://open.spotify.com/playlist/' + id
+              });
+              if (playlists.length >= 40) break;
+            }
+            return { profile, playlists };
+          } catch {
+            return { profile: null, playlists: [] };
+          }
+        })()`,
+        true
+      );
+      return {
+        profile: res?.profile || null,
+        playlists: Array.isArray(res?.playlists) ? res.playlists : []
+      };
+    } catch {
+      return { profile: null, playlists: [] };
+    }
+  }
+
+  async _validateProfile(accessToken, clientToken = '') {
     try {
       const meRes = await fetch('https://api.spotify.com/v1/me', {
-        headers: { Authorization: `Bearer ${accessToken}` }
+        headers: this._buildApiHeaders(accessToken, clientToken),
+        signal: AbortSignal.timeout(15_000)
       });
       if (!meRes.ok) {
         return { ok: false, status: String(meRes.status), profile: null };
@@ -262,10 +335,19 @@ export class SpotifyClient {
       const res = await fetch(SPOTIFY_ACCOUNTS_TOKEN_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: body.toString()
+        body: body.toString(),
+        signal: AbortSignal.timeout(15_000)
       });
       this._log(res.ok ? 'info' : 'warn', `PKCE refresh HTTP ${res.status}`);
-      if (!res.ok) return false;
+      if (!res.ok) {
+        if (res.status === 400 || res.status === 401) {
+          this.data.connected = false;
+          delete this.data.accessToken;
+          delete this.data.refreshToken;
+          this._save();
+        }
+        return false;
+      }
       const json = await res.json();
       if (!isUsableToken(json?.access_token)) return false;
       this.data.authMode = 'pkce';
@@ -281,6 +363,108 @@ export class SpotifyClient {
     }
   }
 
+  async _refreshWebViaHiddenWindow() {
+    if (this._connectPromise) return false;
+    const epoch = this._sessionEpoch;
+    const ses = this._getSession();
+    const spDc = await this._getSpDcCookie(ses);
+    if (!spDc || this._sessionEpoch !== epoch) return false;
+    return new Promise((resolve) => {
+      let finished = false;
+      let loadedHandled = false;
+      let capturedBearer = '';
+      let capturedClientToken = '';
+      let win = null;
+      let timer = null;
+
+      const done = (ok) => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        if (!this._connectPromise) {
+          try { ses.webRequest.onBeforeSendHeaders(null); } catch {}
+        }
+        if (win && !win.isDestroyed()) {
+          try { win.destroy(); } catch {}
+        }
+        resolve(ok);
+      };
+
+      const saveCaptured = () => {
+        if (this._sessionEpoch !== epoch) return false;
+        this.data.authMode = 'web';
+        this.data.accessToken = capturedBearer;
+        if (capturedClientToken) this.data.clientToken = capturedClientToken;
+        this.data.expiresAt = Date.now() + 50 * 60_000;
+        this.data.hasSpDc = true;
+        this.data.connected = true;
+        this._save();
+        return true;
+      };
+
+      try {
+        ses.webRequest.onBeforeSendHeaders({ urls: ['*://*.spotify.com/*'] }, (details, cb) => {
+          try {
+            const h = details.requestHeaders || {};
+            const auth = h.Authorization || h.authorization || '';
+            const ct = h['client-token'] || h['Client-Token'] || '';
+            if (typeof ct === 'string' && ct.trim().length > 10) capturedClientToken = ct.trim();
+            if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
+              const tok = auth.slice(7).trim();
+              if (isUsableToken(tok)) capturedBearer = tok;
+            }
+            if (capturedBearer && capturedClientToken) {
+              done(saveCaptured());
+            }
+          } catch {}
+          cb({ requestHeaders: details.requestHeaders });
+        });
+      } catch {}
+
+      try {
+        win = new BrowserWindow({
+          width: 900,
+          height: 600,
+          show: false,
+          webPreferences: {
+            partition: SPOTIFY_PARTITION,
+            contextIsolation: true,
+            nodeIntegration: false
+          }
+        });
+      } catch {
+        done(false);
+        return;
+      }
+      win.webContents.on('did-finish-load', async () => {
+        if (finished || loadedHandled) return;
+        const url = win && !win.isDestroyed() ? win.webContents.getURL() || '' : '';
+        if (!url.includes('open.spotify.com')) return;
+        loadedHandled = true;
+        try {
+          await new Promise(r => setTimeout(r, 2500));
+          if (finished || this._sessionEpoch !== epoch) return;
+          const dom = await this._extractPageProfileAndPlaylists(win);
+          if (dom.playlists.length && this._sessionEpoch === epoch) {
+            this.data.cachedPlaylists = dom.playlists;
+            this._save();
+          }
+          if (capturedBearer) {
+            done(saveCaptured());
+          }
+        } catch {}
+      });
+      timer = setTimeout(() => {
+        if (capturedBearer) {
+          done(saveCaptured());
+        } else {
+          done(false);
+        }
+      }, 12_000);
+      win.loadURL('https://open.spotify.com/').catch(() => done(false));
+    });
+  }
+
   async _refreshTokenIfNeeded(force = false) {
     if (!force && this.data.accessToken && this.data.expiresAt && Date.now() < this.data.expiresAt - 60_000) {
       return true;
@@ -294,14 +478,16 @@ export class SpotifyClient {
         const ses = this._getSession();
         const { token, status } = await this._fetchWebToken(ses);
         this._log(token ? 'info' : 'warn', `web refresh get_access_token HTTP ${status}`);
-        if (!token?.accessToken) return false;
-        this.data.authMode = 'web';
-        this.data.accessToken = token.accessToken;
-        this.data.expiresAt = token.expiresAt;
-        this.data.hasSpDc = true;
-        this.data.connected = true;
-        this._save();
-        return true;
+        if (token?.accessToken) {
+          this.data.authMode = 'web';
+          this.data.accessToken = token.accessToken;
+          this.data.expiresAt = token.expiresAt;
+          this.data.hasSpDc = true;
+          this.data.connected = true;
+          this._save();
+          return true;
+        }
+        return await this._refreshWebViaHiddenWindow();
       } catch {
         return false;
       } finally {
@@ -317,7 +503,8 @@ export class SpotifyClient {
       throw new Error('Spotify not connected.');
     }
     const res = await fetch(`https://api.spotify.com/v1${endpoint}`, {
-      headers: { Authorization: `Bearer ${this.data.accessToken}` }
+      headers: this._buildApiHeaders(this.data.accessToken, this.data.clientToken),
+      signal: AbortSignal.timeout(15_000)
     });
     if (res.status === 401 && !retried) {
       const refreshed = await this._refreshTokenIfNeeded(true);
@@ -332,14 +519,17 @@ export class SpotifyClient {
 
     const ses = this._getSession();
 
+    this._log('info', 'Opening Spotify embedded login window.');
     this._connectPromise = new Promise((resolve) => {
       let finished = false;
       let checking = false;
       let capturedBearer = '';
+      let capturedClientToken = '';
       let pollTimer = null;
       let totalTimer = null;
       let spDcTimer = null;
       let spDcSeen = false;
+      let spDcSeenAt = 0;
       let loginWin = null;
       const rejectedTokens = new Set();
 
@@ -348,11 +538,12 @@ export class SpotifyClient {
         tokenHttp: 'none',
         pageExtract: 'miss',
         bearerCaptured: 'no',
+        clientTokenCaptured: 'no',
         meHttp: 'none'
       };
 
       const formatDiag = () =>
-        `sp_dc=${diag.spDc}, get_access_token HTTP ${diag.tokenHttp}, page_extract=${diag.pageExtract}, bearer_captured=${diag.bearerCaptured}, /me HTTP ${diag.meHttp}`;
+        `sp_dc=${diag.spDc}, get_access_token HTTP ${diag.tokenHttp}, page_extract=${diag.pageExtract}, bearer_captured=${diag.bearerCaptured}, client_token=${diag.clientTokenCaptured}, /me HTTP ${diag.meHttp}`;
 
       const cleanup = () => {
         if (pollTimer) {
@@ -396,6 +587,7 @@ export class SpotifyClient {
           diag.spDc = 'present';
           if (!spDcSeen) {
             spDcSeen = true;
+            spDcSeenAt = Date.now();
             this._log('info', 'sp_dc cookie detected; attempting token extraction.');
             spDcTimer = setTimeout(() => {
               done({
@@ -405,11 +597,13 @@ export class SpotifyClient {
             }, SPDC_TOKEN_TIMEOUT_MS);
           }
 
+          const hasCt = Boolean(capturedClientToken);
+          const rejectKey = (tok) => `${tok}:${hasCt}`;
           const candidates = [];
 
           const webRes = await this._fetchWebToken(ses);
           diag.tokenHttp = webRes.status;
-          if (webRes.token?.accessToken && !rejectedTokens.has(webRes.token.accessToken)) {
+          if (webRes.token?.accessToken && !rejectedTokens.has(rejectKey(webRes.token.accessToken))) {
             candidates.push({
               accessToken: webRes.token.accessToken,
               expiresAt: webRes.token.expiresAt,
@@ -420,7 +614,7 @@ export class SpotifyClient {
           const pageTok = await this._extractPageToken(loginWin);
           if (pageTok?.accessToken) {
             diag.pageExtract = 'ok';
-            if (!rejectedTokens.has(pageTok.accessToken)) {
+            if (!rejectedTokens.has(rejectKey(pageTok.accessToken))) {
               candidates.push({
                 accessToken: pageTok.accessToken,
                 expiresAt: pageTok.expiresAt,
@@ -431,33 +625,64 @@ export class SpotifyClient {
             diag.pageExtract = 'miss';
           }
 
-          if (capturedBearer && !rejectedTokens.has(capturedBearer)) {
+          if (capturedBearer && !rejectedTokens.has(rejectKey(capturedBearer))) {
             candidates.push({
               accessToken: capturedBearer,
-              expiresAt: Date.now() + 3600_000,
+              expiresAt: Date.now() + 50 * 60_000,
               source: 'bearer_header'
             });
           }
 
+          const domData = await this._extractPageProfileAndPlaylists(loginWin);
+
           for (const candidate of candidates) {
             if (finished) return;
-            const me = await this._validateProfile(candidate.accessToken);
+            const me = await this._validateProfile(candidate.accessToken, capturedClientToken);
             diag.meHttp = me.status;
             if (me.ok) {
               this.data.authMode = 'web';
               this.data.accessToken = candidate.accessToken;
+              if (capturedClientToken) this.data.clientToken = capturedClientToken;
               this.data.expiresAt = candidate.expiresAt;
               this.data.hasSpDc = true;
               this.data.connected = true;
               this.data.profile = me.profile;
+              this.data.cachedPlaylists = domData.playlists.length ? domData.playlists : [];
               this._save();
               done({ ok: true, profile: me.profile });
               return;
             }
             if (me.status === '401' || me.status === '403') {
-              rejectedTokens.add(candidate.accessToken);
+              rejectedTokens.add(rejectKey(candidate.accessToken));
               this._log('warn', `Rejected candidate token from ${candidate.source}: /me HTTP ${me.status}`);
             }
+          }
+
+          // Fallback: if open.spotify.com is loaded with sp_dc and we captured playlists/profile or Bearer+client-token,
+          // accept the authenticated Web Player session instead of timing out on /v1/me restrictions.
+          const currentUrl = loginWin && !loginWin.isDestroyed() ? loginWin.webContents.getURL() || '' : '';
+          const waitedMs = Date.now() - spDcSeenAt;
+          if (
+            currentUrl.includes('open.spotify.com') &&
+            (domData.playlists.length > 0 || (waitedMs >= 4500 && (capturedBearer || domData.profile)))
+          ) {
+            this.data.authMode = 'web';
+            if (capturedBearer) {
+              this.data.accessToken = capturedBearer;
+              this.data.expiresAt = Date.now() + 50 * 60_000;
+            } else {
+              delete this.data.accessToken;
+              delete this.data.expiresAt;
+            }
+            if (capturedClientToken) this.data.clientToken = capturedClientToken;
+            this.data.hasSpDc = true;
+            this.data.connected = true;
+            this.data.profile = domData.profile || { id: 'spotify-web', name: 'Spotify', avatar: '' };
+            this.data.cachedPlaylists = domData.playlists.length ? domData.playlists : [];
+            this._save();
+            this._log('info', `Connected via open.spotify.com web session (playlists=${domData.playlists.length}).`);
+            done({ ok: true, profile: this.data.profile });
+            return;
           }
         } finally {
           checking = false;
@@ -470,6 +695,11 @@ export class SpotifyClient {
           (details, callback) => {
             try {
               const headers = details.requestHeaders || {};
+              const ct = headers['client-token'] || headers['Client-Token'] || '';
+              if (typeof ct === 'string' && ct.trim().length > 10 && ct.trim() !== capturedClientToken) {
+                capturedClientToken = ct.trim();
+                diag.clientTokenCaptured = 'yes';
+              }
               const auth = headers.Authorization || headers.authorization || '';
               if (typeof auth === 'string' && auth.startsWith('Bearer ')) {
                 const tok = auth.slice(7).trim();
@@ -701,35 +931,175 @@ export class SpotifyClient {
     return this._connectPromise;
   }
 
+  async _fetchEmbedPlaylistTracks(playlistId) {
+    try {
+      const res = await fetch(`https://open.spotify.com/embed/playlist/${encodeURIComponent(playlistId)}`, {
+        headers: { 'User-Agent': WEB_USER_AGENT }
+      });
+      if (!res.ok) return [];
+      const html = await res.text();
+      const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+      if (!m) return [];
+      const nextData = JSON.parse(m[1]);
+      const entity = nextData?.props?.pageProps?.state?.data?.entity;
+      const trackList = Array.isArray(entity?.trackList) ? entity.trackList : [];
+      return trackList
+        .filter(t => t && t.title)
+        .map(t => ({ title: String(t.title), artist: String(t.subtitle || '') }));
+    } catch {
+      return [];
+    }
+  }
+
+  async _scrapePlaylistTracksInHiddenWindow(playlistId) {
+    const ses = this._getSession();
+    const spDc = await this._getSpDcCookie(ses);
+    if (!spDc) return [];
+    return new Promise((resolve) => {
+      let finished = false;
+      let win = null;
+      let timer = null;
+      const done = (tracks) => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        if (win && !win.isDestroyed()) {
+          try { win.destroy(); } catch {}
+        }
+        resolve(tracks);
+      };
+      win = new BrowserWindow({
+        width: 1000,
+        height: 800,
+        show: false,
+        webPreferences: {
+          partition: SPOTIFY_PARTITION,
+          contextIsolation: true,
+          nodeIntegration: false
+        }
+      });
+      win.webContents.on('did-finish-load', async () => {
+        try {
+          for (let attempt = 0; attempt < 6; attempt++) {
+            await new Promise(r => setTimeout(r, 1200));
+            if (finished || win.isDestroyed()) return;
+            const rows = await win.webContents.executeJavaScript(
+              `(() => {
+                const out = [];
+                const seen = new Set();
+                const items = document.querySelectorAll('[data-testid="tracklist-row"]');
+                for (const row of items) {
+                  const titleEl = row.querySelector('a[href*="/track/"] div, [data-testid="internal-track-link"] div, a[href*="/track/"]');
+                  const title = (titleEl?.textContent || '').trim();
+                  if (!title) continue;
+                  const artistEls = Array.from(row.querySelectorAll('a[href*="/artist/"]'));
+                  const artist = artistEls.map(a => (a.textContent || '').trim()).filter(Boolean).join(', ');
+                  const key = title + '|' + artist;
+                  if (seen.has(key)) continue;
+                  seen.add(key);
+                  out.push({ title, artist });
+                }
+                return out;
+              })()`,
+              true
+            );
+            if (Array.isArray(rows) && rows.length > 0) {
+              done(rows);
+              return;
+            }
+          }
+          done([]);
+        } catch {
+          done([]);
+        }
+      });
+      timer = setTimeout(() => done([]), 12_000);
+      win.loadURL(`https://open.spotify.com/playlist/${encodeURIComponent(playlistId)}`).catch(() => done([]));
+    });
+  }
+
   async getPlaylists() {
-    const data = await this._api('/me/playlists?limit=50');
-    return (data?.items || []).filter(Boolean).map(p => ({
-      id: p.id,
-      name: p.name,
-      tracksTotal: p.tracks?.total || 0,
-      cover: p.images?.[0]?.url || '',
-      url: p.external_urls?.spotify || `https://open.spotify.com/playlist/${p.id}`
-    }));
+    try {
+      const data = await this._api('/me/playlists?limit=50');
+      const list = (data?.items || []).filter(Boolean).map(p => ({
+        id: p.id,
+        name: p.name,
+        tracksTotal: p.tracks?.total || 0,
+        cover: p.images?.[0]?.url || '',
+        url: p.external_urls?.spotify || `https://open.spotify.com/playlist/${p.id}`
+      }));
+      if (list.length) {
+        this.data.cachedPlaylists = list;
+        this._save();
+      }
+      return list;
+    } catch (err) {
+      if (Array.isArray(this.data.cachedPlaylists) && this.data.cachedPlaylists.length > 0) {
+        return this.data.cachedPlaylists;
+      }
+      if (this.data.hasSpDc) {
+        await this._refreshWebViaHiddenWindow();
+        if (Array.isArray(this.data.cachedPlaylists) && this.data.cachedPlaylists.length > 0) {
+          return this.data.cachedPlaylists;
+        }
+      }
+      throw err;
+    }
   }
 
   async getPlaylistTracks(playlistId) {
-    const data = await this._api(`/playlists/${encodeURIComponent(playlistId)}/tracks?limit=100`);
-    return (data?.items || [])
-      .map(it => it?.track)
-      .filter(t => t && t.name)
-      .map(t => ({
-        title: t.name,
-        artist: (t.artists || []).map(a => a.name).join(', ')
-      }));
+    try {
+      const data = await this._api(`/playlists/${encodeURIComponent(playlistId)}/tracks?limit=100`);
+      const tracks = (data?.items || [])
+        .map(it => it?.track)
+        .filter(t => t && t.name)
+        .map(t => ({
+          title: t.name,
+          artist: (t.artists || []).map(a => a.name).join(', ')
+        }));
+      if (tracks.length > 0) return tracks;
+    } catch {}
+
+    const embedTracks = await this._fetchEmbedPlaylistTracks(playlistId);
+    if (embedTracks.length > 0) return embedTracks;
+
+    const scraped = await this._scrapePlaylistTracksInHiddenWindow(playlistId);
+    if (scraped.length > 0) return scraped;
+
+    throw new Error('Could not load tracks from this Spotify playlist.');
   }
 
   async getTopTracks() {
-    const data = await this._api('/me/top/tracks?limit=20&time_range=short_term');
-    return (data?.items || [])
-      .filter(t => t && t.name)
-      .map(t => ({
-        title: t.name,
-        artist: (t.artists || []).map(a => a.name).join(', ')
-      }));
+    try {
+      const data = await this._api('/me/top/tracks?limit=20&time_range=short_term');
+      const list = (data?.items || [])
+        .filter(t => t && t.name)
+        .map(t => ({
+          title: t.name,
+          artist: (t.artists || []).map(a => a.name).join(', ')
+        }));
+      if (list.length > 0) return list;
+    } catch {}
+
+    try {
+      const recent = await this._api('/me/player/recently-played?limit=20');
+      const list = (recent?.items || [])
+        .map(it => it?.track)
+        .filter(t => t && t.name)
+        .map(t => ({
+          title: t.name,
+          artist: (t.artists || []).map(a => a.name).join(', ')
+        }));
+      if (list.length > 0) return list;
+    } catch {}
+
+    const cached = Array.isArray(this.data.cachedPlaylists) ? this.data.cachedPlaylists : [];
+    if (cached.length > 0) {
+      try {
+        const plTracks = await this.getPlaylistTracks(cached[0].id);
+        if (plTracks.length > 0) return plTracks.slice(0, 12);
+      } catch {}
+    }
+    return [];
   }
 }

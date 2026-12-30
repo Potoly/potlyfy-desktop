@@ -163,6 +163,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [spConnecting, setSpConnecting] = useState(false);
   const [spClientId, setSpClientId] = useState('');
   const [spRedirectUri, setSpRedirectUri] = useState('http://127.0.0.1:43821/spotify/callback');
+  const [downloadDir, setDownloadDir] = useState('');
   const [updateStatus, setUpdateStatus] = useState<string>('');
   const [updateUrl, setUpdateUrl] = useState<string>('');
   const [updateInstallerUrl, setUpdateInstallerUrl] = useState<string>('');
@@ -173,13 +174,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (open) setTab(initialTab);
+    if (open && !wasOpenRef.current) {
+      setTab(initialTab);
+      setDupMessage('');
+      setSpotifyMsg('');
+      if (!installingUpdate) {
+        setUpdateStatus('');
+      }
+    }
   }, [open, initialTab]);
 
   useEffect(() => {
     if (!open || tab !== 'library') return;
+    let cancelled = false;
+    window.potlyfy.getDownloadDir?.().then(res => {
+      if (!cancelled && res?.dir) setDownloadDir(res.dir);
+    }).catch(() => {});
     window.potlyfy.spotifyStatus?.().then(st => {
-      if (!st) return;
+      if (cancelled || !st) return;
       setSpConnected(Boolean(st.connected));
       setSpProfile(st.profile ? { name: st.profile.name, avatar: st.profile.avatar } : null);
       if (typeof st.clientId === 'string') setSpClientId(st.clientId);
@@ -187,16 +199,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (st.connected) {
         setSpLoading(true);
         window.potlyfy.spotifyPlaylists?.().then(res => {
+          if (cancelled) return;
           if (res?.ok && res.playlists) setSpPlaylists(res.playlists);
-        }).finally(() => setSpLoading(false));
+          else {
+            setSpPlaylists([]);
+            if (res?.error) setSpotifyMsg(res.error);
+          }
+        }).catch(err => {
+          if (!cancelled) {
+            setSpPlaylists([]);
+            setSpotifyMsg(String((err as Error)?.message || err));
+          }
+        }).finally(() => {
+          if (!cancelled) setSpLoading(false);
+        });
       } else {
         setSpPlaylists([]);
       }
     }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [open, tab]);
 
   useEffect(() => {
-    if (!open || tab !== 'diagnostics') return;
+    if (!installingUpdate && (!open || tab !== 'diagnostics')) return;
     const unsub = window.potlyfy.onUpdateProgress?.(p => {
       if (p.stage === 'installing') {
         setUpdateStatus(
@@ -215,7 +242,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return () => {
       unsub?.();
     };
-  }, [open, tab, settings.language]);
+  }, [open, tab, installingUpdate, settings.language]);
 
   useEffect(() => {
     if (open) {
@@ -321,6 +348,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             : 'Spotify connected & recommendations updated!'
         );
       }
+      try {
+        window.dispatchEvent(new CustomEvent('potlyfy:spotify-auth-changed'));
+      } catch {}
     } finally {
       setSpLoading(false);
     }
@@ -878,6 +908,35 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 {dupMessage && <p className="settings-feedback">{dupMessage}</p>}
 
+                <h3>{s.downloadsHeading}</h3>
+                <div className="account-card download-dir-card">
+                  <div className="account-card-info">
+                    <strong>{s.downloadFolderLabel}</strong>
+                    <span className="download-dir-path" title={downloadDir || 'Music\\Potlyfy'}>
+                      {downloadDir || 'Music\\Potlyfy'}
+                    </span>
+                  </div>
+                  <div className="settings-inline-actions" style={{ gap: 6, marginTop: 0 }}>
+                    <button
+                      type="button"
+                      className="pill-btn compact"
+                      onClick={() => window.potlyfy.openDownloadsFolder?.()}
+                    >
+                      {s.openFolder}
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn compact"
+                      onClick={async () => {
+                        const res = await window.potlyfy.chooseDownloadDir?.();
+                        if (res?.ok && res.dir) setDownloadDir(res.dir);
+                      }}
+                    >
+                      {s.chooseFolder}
+                    </button>
+                  </div>
+                </div>
+
                 <h3>{isPt ? 'Conectar conta do Spotify' : 'Connect Spotify Account'}</h3>
                 <div className="account-card" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}>
                   {spConnected ? (
@@ -901,6 +960,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             setSpProfile(null);
                             setSpPlaylists([]);
                             setSpotifyMsg('');
+                            try {
+                              window.dispatchEvent(new CustomEvent('potlyfy:spotify-auth-changed'));
+                            } catch {}
                           } catch (err) {
                             setSpotifyMsg(String((err as Error)?.message || err));
                           }
@@ -957,21 +1019,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             : (isPt ? 'Conectar Spotify' : 'Connect Spotify')}
                         </button>
                       </div>
-                      <details style={{ marginTop: 4 }}>
-                        <summary
-                          className="settings-muted"
-                          style={{ cursor: 'pointer', fontSize: 12, userSelect: 'none' }}
-                        >
+                      <details className="spotify-advanced-details">
+                        <summary className="spotify-advanced-summary">
                           {isPt
-                            ? 'Avançado: Conectar com Client ID (OAuth PKCE)'
-                            : 'Advanced: Connect with Client ID (OAuth PKCE)'}
+                            ? 'Avançado: conectar com Client ID próprio (OAuth PKCE)'
+                            : 'Advanced: connect with custom Client ID (OAuth PKCE)'}
                         </summary>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 8 }}>
-                          <p className="settings-muted" style={{ margin: 0, fontSize: 12 }}>
+                        <div className="spotify-advanced-body">
+                          <p className="settings-muted" style={{ margin: 0, fontSize: 11.5 }}>
                             {isPt
-                              ? `Adicione este Redirect URI no seu app do Spotify Developer Dashboard: ${spRedirectUri || 'http://127.0.0.1:43821/spotify/callback'}`
-                              : `Add this Redirect URI in your Spotify Developer Dashboard app: ${spRedirectUri || 'http://127.0.0.1:43821/spotify/callback'}`}
+                              ? 'Opcional — usuários comuns só precisam do botão verde acima. Para usar um app próprio no Spotify Developer Dashboard, cadastre este Redirect URI:'
+                              : 'Optional — regular users only need the green button above. To use your own Spotify Developer Dashboard app, add this Redirect URI:'}
                           </p>
+                          <code className="spotify-redirect-code">
+                            {spRedirectUri || 'http://127.0.0.1:43821/spotify/callback'}
+                          </code>
                           <div className="settings-inline-actions" style={{ gap: 8 }}>
                             <input
                               type="text"
@@ -1209,7 +1271,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="diag-grid">
                   <div className="diag-card">
                     <span>{s.version}</span>
-                    <strong>Potlyfy Native 2.1.1</strong>
+                    <strong>Potlyfy Native 2.1.2</strong>
                   </div>
                   <div className="diag-card">
                     <span>{s.lastResponse}</span>
@@ -1249,7 +1311,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <button
                     type="button"
                     className="pill-btn"
-                    disabled={checkingUpdate}
+                    disabled={checkingUpdate || installingUpdate}
                     onClick={async () => {
                       setCheckingUpdate(true);
                       setUpdateStatus('');
@@ -1278,6 +1340,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               : `You are on the latest version (v${res.currentVersion}).`
                           );
                         }
+                      } catch {
+                        setUpdateStatus(
+                          settings.language === 'pt'
+                            ? 'Não foi possível verificar atualizações agora.'
+                            : 'Could not check for updates right now.'
+                        );
                       } finally {
                         setCheckingUpdate(false);
                       }
@@ -1337,13 +1405,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="button"
                     className="pill-btn"
                     onClick={async () => {
-                      const report = await window.potlyfy.getDiagReport?.();
-                      if (report && navigator.clipboard?.writeText) {
-                        await navigator.clipboard.writeText(report).catch(() => {});
+                      try {
+                        const report = await window.potlyfy.getDiagReport?.();
+                        if (!report || !navigator.clipboard?.writeText) {
+                          throw new Error('Clipboard unavailable');
+                        }
+                        await navigator.clipboard.writeText(report);
                         setUpdateStatus(
                           settings.language === 'pt'
                             ? 'Log copiado para a área de transferência!'
                             : 'Diagnostic log copied to clipboard!'
+                        );
+                      } catch {
+                        setUpdateStatus(
+                          settings.language === 'pt'
+                            ? 'Não foi possível copiar o log.'
+                            : 'Could not copy diagnostic log.'
                         );
                       }
                     }}

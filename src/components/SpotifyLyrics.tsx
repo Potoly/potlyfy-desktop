@@ -11,8 +11,20 @@ export interface SpotifyLyricsProps {
   currentTime: number;
   duration: number;
   playing: boolean;
+  getCurrentTime?: () => number;
   onSeek?: (timeSec: number) => void;
   onClose?: () => void;
+}
+
+function findSyncedLineIndex(synced: SyncedLyricLine[], timeSec: number, offsetSec: number): number {
+  const t = timeSec + 0.16 + offsetSec;
+  if (synced.length > 0 && t < synced[0].timeSec) return -1;
+  let idx = -1;
+  for (let i = 0; i < synced.length; i++) {
+    if (synced[i].timeSec <= t) idx = i;
+    else break;
+  }
+  return idx;
 }
 
 export const SpotifyLyrics: React.FC<SpotifyLyricsProps> = ({
@@ -24,6 +36,7 @@ export const SpotifyLyrics: React.FC<SpotifyLyricsProps> = ({
   currentTime,
   duration,
   playing,
+  getCurrentTime,
   onSeek,
   onClose
 }) => {
@@ -31,13 +44,37 @@ export const SpotifyLyrics: React.FC<SpotifyLyricsProps> = ({
   const lineRefs = useRef<(HTMLElement | null)[]>([]);
   const manualPauseUntilRef = useRef(0);
   const [offsetSec, setOffsetSec] = React.useState(0);
+  const [rafIdx, setRafIdx] = React.useState<number | null>(null);
 
   useEffect(() => {
     setOffsetSec(0);
+    setRafIdx(null);
     manualPauseUntilRef.current = 0;
   }, [trackId]);
 
   const isSynced = Boolean(synced && synced.length > 0);
+
+  // P7: High-precision rAF clock while playing so synced lyrics never lag at 1.5x–2x speed
+  useEffect(() => {
+    if (!playing || !isSynced || !synced?.length || !getCurrentTime) {
+      setRafIdx(null);
+      return;
+    }
+    let rafId = 0;
+    let disposed = false;
+    const tick = () => {
+      if (disposed) return;
+      const nowTime = getCurrentTime();
+      const idx = findSyncedLineIndex(synced, nowTime, offsetSec);
+      setRafIdx(prev => (prev === idx ? prev : idx));
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      disposed = true;
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [playing, isSynced, synced, offsetSec, getCurrentTime]);
 
   const plainLines = useMemo(() => {
     if (isSynced || !text) return [];
@@ -57,21 +94,15 @@ export const SpotifyLyrics: React.FC<SpotifyLyricsProps> = ({
 
   const activeLineIndex = useMemo(() => {
     if (isSynced && synced) {
-      const t = currentTime + 0.16 + offsetSec;
-      if (synced.length > 0 && t < synced[0].timeSec) return -1;
-      let idx = -1;
-      for (let i = 0; i < synced.length; i++) {
-        if (synced[i].timeSec <= t) idx = i;
-        else break;
-      }
-      return idx;
+      if (rafIdx !== null && playing) return rafIdx;
+      return findSyncedLineIndex(synced, currentTime, offsetSec);
     }
     if (!nonEmptyPlainIndices.length) return -1;
     if (!Number.isFinite(duration) || duration <= 0) return nonEmptyPlainIndices[0];
     const progress = Math.max(0, Math.min(0.9999, currentTime / duration));
     const slot = Math.floor(progress * nonEmptyPlainIndices.length);
     return nonEmptyPlainIndices[Math.min(nonEmptyPlainIndices.length - 1, slot)];
-  }, [isSynced, synced, currentTime, offsetSec, duration, nonEmptyPlainIndices]);
+  }, [isSynced, synced, rafIdx, playing, currentTime, offsetSec, duration, nonEmptyPlainIndices]);
 
   useEffect(() => {
     lineRefs.current.length = isSynced ? (synced?.length || 0) : plainLines.length;
@@ -167,7 +198,7 @@ export const SpotifyLyrics: React.FC<SpotifyLyricsProps> = ({
           manualPauseUntilRef.current = Date.now() + 4000;
         }}
       >
-        {loading ? (
+        {loading && !hasContent ? (
           <div className="spotify-lyrics-empty">Carregando letra...</div>
         ) : !hasContent ? (
           <div className="spotify-lyrics-empty">
